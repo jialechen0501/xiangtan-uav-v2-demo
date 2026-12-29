@@ -1,0 +1,71 @@
+{
+  "active_model_id": "xtu_campus_default",
+  "models": [
+    {
+      "id": "xtu_campus_default",
+      "name": "湘潭大学（研究生院片区）三维校园模型",
+      "region": "湘潭大学研究生院",
+      "is_placeholder": true,
+      "source_note": "程序化概念三维校园模型（支持一键上传大疆智图/ContextCapture真实航测 .glb/.gltf 热替换）",
+      "file_rel_path": "models3d/xtu_campus/xtu_campus_preview.glb",
+      "format": "glb",
+      "size_bytes": 539432,
+      "anchor": {
+        "longitude": 112.8502,
+        "latitude": 27.8855,
+        "base_elevation_m": 39.0
+      },
+      "transform": {
+        "scale": 1.0,
+        "rotation_y_deg": 0.0,
+        "offset_x": 0.0,
+        "offset_y": 0.0,
+        "offset_z": 0.0
+      },
+      "landmarks": [
+        {
+          "name": "湘潭大学·三拱门地标",
+          "x": -18,
+          "y": 18,
+          "z": 132
+        },
+        {
+          "name": "研究生院主楼群",
+          "x": -78,
+          "y": 27,
+          "z": -10
+        },
+        {
+          "name": "图书馆 / 逸夫楼",
+          "x": -58,
+          "y": 37,
+          "z": -98
+        },
+        {
+          "name": "蓝顶工程实训楼",
+          "x": 46,
+          "y": 16,
+          "z": 76
+        },
+        {
+          "name": "机电能源冷却中心",
+          "x": 22,
+          "y": 11,
+          "z": 6
+        },
+        {
+          "name": "校园人工湖与湖心亭",
+          "x": 98,
+          "y": 9,
+          "z": -46
+        },
+        {
+          "name": "校园运动场",
+          "x": -142,
+          "y": 6,
+          "z": -96
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,183 @@
+/* ============================================================================
+   云端演示站移动端（手机/平板）深度自适应样式
+   ============================================================================ */
+.mobile-bottom-nav {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  body {
+    overflow: hidden;
+  }
+
+  .topbar {
+    height: auto !important;
+    min-height: 50px;
+    padding: 6px 10px !important;
+    flex-wrap: wrap;
+    gap: 6px !important;
+  }
+
+  .topbar-left {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .brand-title {
+    font-size: 14px !important;
+  }
+
+  .brand-sub {
+    font-size: 10.5px !important;
+    max-width: 82vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topbar-center {
+    width: 100%;
+    overflow-x: auto;
+    justify-content: flex-start !important;
+    gap: 6px !important;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .topbar-center .segmented {
+    flex-shrink: 0;
+  }
+
+  .topbar-center .seg-btn {
+    padding: 4px 8px !important;
+    font-size: 11.5px !important;
+  }
+
+  .topbar-right {
+    display: none !important;
+  }
+
+  .workspace {
+    position: relative !important;
+    height: calc(100dvh - 102px - 54px) !important;
+    min-height: 0 !important;
+    display: block !important;
+  }
+
+  .panel-resizer,
+  .panel-resizer-h,
+  .edge-restore-btn,
+  .overview-box {
+    display: none !important;
+  }
+
+  .stage-area,
+  .map-column {
+    width: 100% !important;
+    height: 100% !important;
+  }
+
+  .measure-toolbar {
+    top: 8px !important;
+    left: 44px !important;
+    right: 8px !important;
+    max-width: calc(100vw - 54px);
+    overflow-x: auto;
+    flex-wrap: nowrap !important;
+    padding: 4px 6px !important;
+  }
+
+  .playback-bar {
+    padding: 5px 8px !important;
+    gap: 6px !important;
+  }
+
+  .playback-info {
+    display: none !important;
+  }
+
+  /* 移动端按底部导航切换显示：地图 / 列表 / 详情 */
+  body[data-mobile-pane="map"] #leftSidebar,
+  body[data-mobile-pane="map"] #detailPanel {
+    display: none !important;
+  }
+
+  body[data-mobile-pane="list"] #leftSidebar {
+    display: flex !important;
+    position: fixed !important;
+    left: 0 !important;
+    right: 0 !important;
+    top: 98px !important;
+    bottom: 54px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    z-index: 950 !important;
+  }
+
+  body[data-mobile-pane="list"] #detailPanel {
+    display: none !important;
+  }
+
+  body[data-mobile-pane="detail"] #detailPanel {
+    display: flex !important;
+    position: fixed !important;
+    left: 0 !important;
+    right: 0 !important;
+    top: 98px !important;
+    bottom: 54px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    z-index: 950 !important;
+  }
+
+  body[data-mobile-pane="detail"] #leftSidebar {
+    display: none !important;
+  }
+
+  .chat-drawer {
+    left: 6px !important;
+    right: 6px !important;
+    width: auto !important;
+    top: 96px !important;
+    bottom: 60px !important;
+    height: auto !important;
+    z-index: 1200 !important;
+  }
+
+  .modal-card {
+    width: 96vw !important;
+    max-width: 96vw !important;
+    max-height: 82dvh !important;
+  }
+
+  /* 底部固定导航条 */
+  .mobile-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 54px;
+    background: #0f172a;
+    border-top: 1px solid #334155;
+    z-index: 1300;
+    padding: 4px 4px env(safe-area-inset-bottom);
+    gap: 4px;
+  }
+
+  .mnav-btn {
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: #cbd5e1;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .mnav-btn.active {
+    background: #0284c7;
+    color: #ffffff;
+  }
+}

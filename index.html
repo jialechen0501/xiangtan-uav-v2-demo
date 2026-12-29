@@ -1,0 +1,1354 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>湘潭市无人机巡检数据管理系统</title>
+  <link rel="stylesheet" href="./vendor/leaflet/leaflet.min.css" />
+  <link rel="stylesheet" href="./vendor/leaflet-markercluster/MarkerCluster.min.css" />
+  <link rel="stylesheet" href="./vendor/leaflet-markercluster/MarkerCluster.Default.min.css" />
+  <link rel="stylesheet" href="./styles.css"
+  <link rel="stylesheet" href="./cloud-mobile.css" /> />
+  <script src="./vendor/leaflet/leaflet.min.js"></script>
+  <script src="./vendor/leaflet-markercluster/leaflet.markercluster.min.js"></script>
+  <script src="./vendor/three/three.min.js"></script>
+  <script src="./vendor/three/OrbitControls.js"></script>
+  <script src="./vendor/three/GLTFLoader.js"></script>
+</head>
+<body>
+  <!-- 顶部导航栏 -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-dot"></div>
+      <div>
+        <div class="brand-title">湘潭市无人机巡检数据管理系统</div>
+        <div class="brand-sub" id="dbStatusText">正在连接 SQL Server (无人机巡检数据库)...</div>
+      </div>
+    </div>
+
+    <div class="topbar-center">
+      <div class="segmented" role="group" aria-label="视图切换">
+        <button id="btnView2d" class="seg-btn active" type="button">2D 地图</button>
+        <button id="btnView3dScene" class="seg-btn" type="button" title="湘潭大学三维实景建模与航线联动（.glb/.gltf）">3D 实景</button>
+        <button id="btnView3dTiles" class="seg-btn" type="button" title="大疆智图 OGC 3D Tiles (tileset.json + .b3dm) 倾斜摄影实景引擎">3D Tiles</button>
+        <button id="btnView3d" class="seg-btn" type="button">3D 立方体</button>
+      </div>
+      <div class="segmented" id="basemapSwitch" role="group" aria-label="底图切换">
+        <button id="btnBaseGaodeSat" class="seg-btn active" type="button">高德卫星</button>
+        <button id="btnBaseGaode" class="seg-btn" type="button">高德电子</button>
+        <button id="btnBaseEsri" class="seg-btn" type="button">Esri卫星</button>
+      </div>
+      <div class="segmented" role="group" aria-label="分色模式">
+        <button id="btnColorType" class="seg-btn active" type="button">按类型</button>
+        <button id="btnColorDevice" class="seg-btn" type="button">按设备</button>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btnResetLayout" class="btn btn-outline-dark" type="button" title="恢复全部面板默认大小与位置">重置</button>
+      <button id="btnOpenStats" class="btn btn-outline-dark" type="button">统计</button>
+      <button id="btnOpenReports" class="btn btn-outline-dark" type="button" title="单点报告台账、人工复核与项目综合巡检报告">巡检报告</button>
+      <button id="btnToggleAiChat" class="btn btn-outline-dark" type="button">问答</button>
+      <button id="btnOpenVideoVision" class="btn btn-outline-dark" type="button" title="无人机视频目标检测与双画面对比">视频检测</button>
+      <button id="btnOpenManage" class="btn btn-outline-dark hidden" type="button">管理</button>
+      <button id="btnOpenCreate" class="btn btn-primary hidden" type="button">+ 录入</button>
+      <span id="userBadge" class="user-badge">未登录</span>
+      <button id="btnLogout" class="btn btn-ghost" type="button">切换</button>
+    </div>
+  </header>
+
+  <!-- 主工作区 -->
+  <main class="workspace">
+    <button id="btnExpandLeft" class="edge-restore-btn edge-left hidden" type="button" title="展开左侧检索面板">» 检索</button>
+    <!-- 左侧：多维检索与列表 -->
+    <aside id="leftSidebar" class="sidebar">
+      <div class="dock-header">
+        <span class="dock-title">目录与检索</span>
+        <button id="btnCollapseLeft" class="dock-btn" type="button" title="折叠左侧面板">«</button>
+      </div>
+      <section id="searchPane" class="pane-section sidebar-search-pane">
+        <div class="panel-title-row">
+          <span class="panel-title">多维时空检索</span>
+          <div class="label-actions">
+            <button id="btnToggleCoordInput" class="btn btn-link btn-xs" type="button">坐标范围输入</button>
+            <button id="btnToggleSearchPane" class="dock-btn" type="button" title="折叠/展开检索条件">▾</button>
+          </div>
+        </div>
+        <div id="searchPaneBody" class="pane-body">
+          <div class="filter-grid">
+            <label class="time-field">
+              <span>开始时间</span>
+              <input id="fStartTime" type="datetime-local" step="1" />
+            </label>
+            <label class="time-field">
+              <span>结束时间</span>
+              <input id="fEndTime" type="datetime-local" step="1" />
+            </label>
+            <label>
+              <span>最小航高 (m)</span>
+              <input id="fMinAlt" type="number" step="0.1" placeholder="如 50" />
+            </label>
+            <label>
+              <span>最大航高 (m)</span>
+              <input id="fMaxAlt" type="number" step="0.1" placeholder="如 150" />
+            </label>
+            <label>
+              <span>数据类型</span>
+              <select id="fDataType">
+                <option value="all">全部类型</option>
+                <option value="ortho_photo">正射照片 (Pitch ≤ -80°)</option>
+                <option value="oblique_photo">倾斜摄影照片</option>
+                <option value="video">无人机巡检视频</option>
+              </select>
+            </label>
+            <label>
+              <span>无人机型号</span>
+              <select id="fDeviceId">
+                <option value="all">全部设备</option>
+              </select>
+            </label>
+            <label class="full-span">
+              <div class="label-row">
+                <span>所属项目 / 航飞架次</span>
+                <div class="label-actions">
+                  <button id="btnOpenProject" class="btn btn-link btn-xs hidden" type="button">+ 新建</button>
+                  <button id="btnManageProjects" class="btn btn-link btn-xs hidden" type="button">管理</button>
+                </div>
+              </div>
+              <select id="fMissionId">
+                <option value="all">全部项目 / 架次</option>
+              </select>
+            </label>
+            <label class="full-span">
+              <span>关键字（编码 / 文件名 / 巡检人 / 区域 / 项目名）</span>
+              <input id="fKeyword" type="text" placeholder="如 研究生院 / 0051" />
+            </label>
+          </div>
+
+          <!-- 手动坐标范围输入面板 -->
+          <div id="coordBboxPanel" class="coord-panel hidden">
+            <div class="coord-grid">
+              <input id="bMinLon" type="number" step="0.0001" placeholder="最小经度" />
+              <input id="bMaxLon" type="number" step="0.0001" placeholder="最大经度" />
+              <input id="bMinLat" type="number" step="0.0001" placeholder="最小纬度" />
+              <input id="bMaxLat" type="number" step="0.0001" placeholder="最大纬度" />
+            </div>
+            <button id="btnApplyCoordBbox" class="btn btn-primary btn-xs" type="button">应用 WGS84 范围查询</button>
+          </div>
+
+          <div class="filter-actions">
+            <button id="btnSearch" class="btn btn-primary" type="button">查询</button>
+            <button id="btnReset" class="btn btn-secondary" type="button">重置</button>
+            <button id="btnBoxSelect" class="btn btn-outline" type="button">框选区域</button>
+            <button id="btnImportBoundary" class="btn btn-outline" type="button">导入 KML/GeoJSON</button>
+            <input id="boundaryFileInput" type="file" accept=".kml,.kmz,.geojson,.json" class="hidden" />
+            <button id="btnClearSpatial" class="btn btn-ghost hidden" type="button">清除空间范围</button>
+            <button id="btnExportGeoJson" class="btn btn-outline" type="button">导出 GeoJSON</button>
+          </div>
+          <div id="bboxIndicator" class="bbox-chip hidden"></div>
+        </div>
+      </section>
+
+      <div id="resizerLeftSplit" class="panel-resizer-h" title="上下拖拽调整检索区与列表区高度"></div>
+
+      <div id="leftListPane" class="sidebar-list-pane">
+        <!-- 统计摘要 -->
+        <section id="kpiStrip" class="kpi-strip">
+          <div class="kpi-card">
+            <div class="kpi-val" id="kpiTotal">0</div>
+            <div class="kpi-lbl">匹配总数</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val kpi-blue" id="kpiOrtho">0</div>
+            <div class="kpi-lbl">正射照片</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val kpi-amber" id="kpiOblique">0</div>
+            <div class="kpi-lbl">倾斜照片</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val kpi-green" id="kpiTrackLen">0km</div>
+            <div class="kpi-lbl">估算航程</div>
+          </div>
+        </section>
+
+        <!-- 结果列表 -->
+        <section class="list-section">
+          <div class="list-header">
+            <span>巡检点位列表</span>
+            <div class="label-actions">
+              <button id="btnListSelectAll" class="dock-btn" type="button" title="全选 / 取消全选当前列表点位">全选</button>
+              <span id="listCountHint" class="muted">0 条</span>
+              <button id="btnToggleKpi" class="dock-btn" type="button" title="折叠/展开统计卡片">▾ 统计</button>
+            </div>
+          </div>
+          <div id="recordList" class="record-list"></div>
+        </section>
+      </div>
+    </aside>
+
+    <div id="resizerLeft" class="panel-resizer" title="左右拖拽调整左侧检索栏宽度"></div>
+
+    <!-- 中央：2D/3D 视口 + 巡飞回放条 + 右下 1/4 媒体/AI 详情窗 -->
+    <section class="stage-area">
+      <div class="map-column">
+        <div class="map-stage">
+          <div id="map2d" class="map-layer"></div>
+
+          <!-- 2D 地图选点批处理、完整航线与测量工具条 -->
+          <div id="measureToolbar" class="measure-toolbar">
+            <button id="btnLocateAll" class="btn btn-outline btn-xs" type="button" title="居中显示全部完整航线与点位">全景</button>
+            <button id="btnLocateSelected" class="btn btn-outline btn-xs" type="button" title="定位到当前选中点位">当前点</button>
+            <span class="toolbar-divider" aria-hidden="true"></span>
+            <button id="btnSelectBox" class="btn btn-outline btn-xs" type="button" title="在地图上拖拽拉框选中范围内点位（按住Shift可追加）">框选点位</button>
+            <button id="btnSelectClick" class="btn btn-outline btn-xs" type="button" title="点击地图点位加入或移出批处理选择">多选点</button>
+            <button id="btnToggleFullTrack" class="btn btn-outline btn-xs active" type="button" title="筛选时始终保持显示完整真实飞行路径">完整航线</button>
+            <button id="btnToggleCluster" class="btn btn-outline btn-xs" type="button" title="大规模点位时开启网格/空间点聚合优化渲染性能">点聚合</button>
+            <span class="toolbar-divider" aria-hidden="true"></span>
+            <button id="btnMeasureDist" class="btn btn-outline btn-xs" type="button">测距</button>
+            <button id="btnMeasureArea" class="btn btn-outline btn-xs" type="button">测面积</button>
+            <button id="btnClearMeasure" class="btn btn-secondary btn-xs hidden" type="button">清除测量</button>
+            <span id="measureOutput" class="measure-readout hidden"></span>
+          </div>
+
+          <!-- 3D 实景三维建模容器（湘潭大学三维校园 + 真实无人机 .glb/.gltf 热替换） -->
+          <div id="view3dScene" class="view3d hidden">
+            <div class="view3d-toolbar">
+              <span>三维场景模型：</span>
+              <select id="scene3dModelSelect" class="scene3d-select" title="切换三维校园/航测模型"></select>
+              <button id="btnScene3dLandmarks" class="seg-btn active" type="button">地标</button>
+              <button id="btnScene3dGrid" class="seg-btn active" type="button">网格</button>
+              <button id="btnScene3dFocusSel" class="btn btn-ghost btn-sm" type="button">定位当前点</button>
+              <button id="btnScene3dReset" class="btn btn-ghost btn-sm" type="button">重置视角</button>
+              <button id="btnOpenModel3dModal" class="btn btn-primary btn-xs hidden" type="button" title="上传大疆智图/ContextCapture真实三维模型(.glb/.gltf)并替换">替换/上传真实模型(.glb)</button>
+              <span id="scene3dPointBadge" class="filter-mode-chip">场景内联动航拍点：0</span>
+            </div>
+            <div id="scene3dCanvasWrap" class="scene3d-canvas-wrap">
+              <div id="scene3dLandmarks" class="scene3d-landmarks"></div>
+              <div id="scene3dStatus" class="scene3d-status">正在初始化湘潭大学三维实景...</div>
+              <div id="scene3dTooltip" class="tooltip3d hidden"></div>
+            </div>
+          </div>
+
+          <!-- 3D Tiles (tileset.json) 大疆智图倾斜摄影流式实景容器（CesiumJS） -->
+          <div id="view3dTiles" class="view3d hidden">
+            <div class="view3d-toolbar">
+              <span>3D Tiles 数据源：</span>
+              <select id="tiles3dSelect" class="scene3d-select" title="切换本地湘潭大学或互联网 3D Tiles (tileset.json)"></select>
+              <button id="btnTiles3dFlyModel" class="btn btn-ghost btn-sm" type="button">定位模型</button>
+              <button id="btnTiles3dFlySel" class="btn btn-ghost btn-sm" type="button">定位当前点</button>
+              <button id="btnOpenTiles3dModal" class="btn btn-primary btn-xs hidden" type="button" title="上传大疆智图 tileset.json 压缩包或挂载外部 URL">导入大疆 3D Tiles</button>
+            </div>
+            <div class="scene3d-canvas-wrap">
+              <div id="tiles3dContainer" style="width:100%;height:100%;"></div>
+              <div id="tiles3dStatus" class="scene3d-status">点击顶部「3D Tiles」自动加载 Cesium 倾斜摄影引擎...</div>
+            </div>
+          </div>
+
+          <!-- 3D 时空立方体容器 -->
+          <div id="view3d" class="view3d hidden">
+            <div class="view3d-toolbar">
+              <span>Z 轴映射维度：</span>
+              <button id="btnZAlt" class="seg-btn active" type="button">飞行高度 (m)</button>
+              <button id="btnZTime" class="seg-btn" type="button">拍摄时间序列 (T)</button>
+              <button id="btnToggle3dBasemap" class="seg-btn active" type="button">卫星底图</button>
+              <button id="btnReset3d" class="btn btn-ghost btn-sm" type="button">重置视角</button>
+              <span class="muted">左键拖拽旋转 · 滚轮缩放 · 点击点位联动右侧详情</span>
+            </div>
+            <canvas id="canvas3d"></canvas>
+            <div id="tooltip3d" class="tooltip3d hidden"></div>
+          </div>
+
+          <!-- 右上角双向联动位置鹰眼小图 -->
+          <div id="overviewBox" class="overview-box">
+            <div id="overviewDragHandle" class="overview-title" title="按住标题可拖拽移动位置">
+              <span>位置鹰眼（点击定位）</span>
+              <button id="btnToggleOverview" class="dock-btn" type="button" title="折叠/展开鹰眼">−</button>
+            </div>
+            <div id="overviewMap" class="overview-map"></div>
+            <div class="float-resize-handle handle-sw" data-dir="sw" title="拖拽缩放鹰眼"></div>
+            <div class="float-resize-handle handle-se" data-dir="se" title="拖拽缩放鹰眼"></div>
+          </div>
+
+          <!-- 左下角可点击交互图例 -->
+          <div id="mapLegend" class="map-legend">
+            <button id="btnToggleLegend" class="legend-toggle-btn" type="button" title="折叠/展开图例">图例 ▾</button>
+            <div id="mapLegendBody" class="legend-body">
+              <button type="button" class="legend-btn" data-filter-type="ortho_photo"><i class="dot dot-ortho"></i>正射照片</button>
+              <button type="button" class="legend-btn" data-filter-type="oblique_photo"><i class="dot dot-oblique"></i>倾斜照片</button>
+              <button type="button" class="legend-btn" data-filter-type="video"><i class="dot dot-video"></i>视频</button>
+              <span class="legend-item"><i class="dot dot-selected"></i>当前选中</span>
+              <span id="filterHighlightBadge" class="filter-mode-chip hidden">筛选高亮：深色=命中 / 淡色=完整航线</span>
+            </div>
+          </div>
+
+          <!-- 地图拉框选点批处理浮动栏 -->
+          <div id="batchActionBar" class="batch-action-bar hidden">
+            <span id="batchCountText" class="batch-count">已选中 0 个点位</span>
+            <div class="batch-actions">
+              <button id="btnBatchEdit" class="btn btn-primary btn-xs hidden" type="button">批量修改</button>
+              <button id="btnBatchExport" class="btn btn-outline btn-xs" type="button">导出选中</button>
+              <button id="btnBatchDelete" class="btn btn-danger btn-xs hidden" type="button">批量删除</button>
+              <button id="btnBatchClear" class="btn btn-secondary btn-xs" type="button">清空</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 巡飞模拟时间轴回放条 -->
+        <div class="playback-bar">
+          <div class="playback-left">
+            <button id="btnPrevPoint" class="btn btn-secondary btn-xs" type="button" title="快捷键 ←">上一点</button>
+            <button id="btnPlayFlight" class="btn btn-primary btn-xs" type="button">模拟巡飞</button>
+            <button id="btnNextPoint" class="btn btn-secondary btn-xs" type="button" title="快捷键 →">下一点</button>
+            <select id="playSpeed" class="speed-select" title="回放倍速">
+              <option value="1000">0.5x (1秒)</option>
+              <option value="650" selected>1x</option>
+              <option value="300">2x</option>
+              <option value="120">5x</option>
+            </select>
+          </div>
+          <input id="flightSlider" type="range" min="0" max="0" value="0" />
+          <div class="playback-info">
+            <span id="playbackCounter">0 / 0</span>
+            <span id="playbackTime" class="muted">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="resizerRight" class="panel-resizer" title="左右拖拽调整右侧详情栏宽度"></div>
+
+      <!-- 右下 1/4 详情与 AI 分析面板 -->
+      <aside class="detail-panel" id="detailPanel">
+        <div class="detail-header">
+          <div>
+            <div class="detail-title" id="detailCode">请在地图或列表中选择一个点位</div>
+            <div class="detail-sub" id="detailSub">支持查看实拍原图、姿态精度、编辑修改及 AI 报告生成</div>
+          </div>
+          <div class="detail-header-actions">
+            <button id="btnEditRecord" class="btn btn-outline btn-xs hidden" type="button">编辑</button>
+            <button id="btnDeleteRecord" class="btn btn-danger btn-xs hidden" type="button">删除</button>
+            <button id="btnCollapseRight" class="dock-btn" type="button" title="折叠右侧详情面板">»</button>
+          </div>
+        </div>
+
+        <div id="detailEmpty" class="detail-empty">
+          点击左侧列表、2D 地图、3D 立方体或拖动下方巡飞进度条，即可联动预览航拍影像与参数。
+        </div>
+
+        <div id="detailContent" class="detail-content hidden">
+          <section id="detailMediaPane" class="sub-pane detail-media-pane">
+            <div class="sub-pane-head">
+              <span>实拍影像预览</span>
+              <div class="label-actions">
+                <div id="mediaDetectToggleBar" class="segmented detect-switch hidden" role="group" aria-label="原图与检测结果图切换">
+                  <button id="btnShowRawImg" class="seg-btn active" type="button">原图</button>
+                  <button id="btnShowDetImg" class="seg-btn" type="button">检测结果图</button>
+                </div>
+                <button id="btnToggleMediaPane" class="dock-btn" type="button" title="折叠/展开影像预览">▾</button>
+              </div>
+            </div>
+            <div class="media-box">
+              <img id="previewImg" class="preview-media clickable hidden" alt="无人机实拍影像" title="点击放大看图" />
+              <video id="previewVideo" class="preview-media hidden" controls></video>
+              <div id="videoTrackModeBar" class="video-mode-bar hidden">
+                <span>视频定位模式：</span>
+                <button id="btnVidModeProp" class="seg-btn active" type="button">时间比例法</button>
+                <button id="btnVidModeCoord" class="seg-btn" type="button">原生坐标法</button>
+              </div>
+              <div id="mediaLoading" class="media-loading hidden">正在加载缩略图...</div>
+              <div id="mediaFallback" class="media-fallback hidden"></div>
+              <div class="media-links">
+                <button id="btnDetectCurrentVideo" class="btn btn-primary btn-xs hidden" type="button">视频目标检测</button>
+                <button id="btnImportVideoSrt" class="btn btn-outline btn-xs hidden" type="button" title="导入大疆视频同名 .SRT 航迹字幕文件">导入 .SRT 轨迹</button>
+                <input id="videoSrtInput" type="file" accept=".srt" class="hidden" />
+                <button id="btnOpenCompare" class="btn btn-outline btn-xs hidden" type="button" title="原图与检测图/相邻影像交互卷帘对比">卷帘对比</button>
+                <button id="btnOpenLightbox" class="btn btn-link btn-xs hidden" type="button">放大看图</button>
+                <a id="openOriginalLink" class="media-link hidden" target="_blank" rel="noopener">查看原始文件</a>
+              </div>
+            </div>
+          </section>
+
+          <div id="resizerDetailMedia" class="panel-resizer-h" title="上下拖拽调整影像预览区高度"></div>
+
+          <section id="detailMetaPane" class="sub-pane detail-meta-pane">
+            <div class="sub-pane-head">
+              <span>元数据与姿态属性</span>
+              <button id="btnToggleMetaPane" class="dock-btn" type="button" title="折叠/展开属性表">▾</button>
+            </div>
+            <div class="meta-grid" id="metaGrid"></div>
+          </section>
+
+          <div id="resizerDetailAi" class="panel-resizer-h" title="上下拖拽调整属性区与报告区高度"></div>
+
+          <section id="detailAiPane" class="sub-pane detail-ai-pane">
+            <div class="ai-box">
+              <div class="ai-header">
+                <span>目标检测与报告</span>
+                <div class="ai-controls">
+                  <select id="aiModelSelect" title="选择检测算法模型">
+                    <option value="visdrone">人车交通 (VisDrone)</option>
+                  </select>
+                  <select id="aiTaskType">
+                    <option value="report">巡检报告生成</option>
+                    <option value="missed_check">漏检/误检复核</option>
+                    <option value="crowd">人流密度评估</option>
+                    <option value="parking">违停车辆核查</option>
+                  </select>
+                  <button id="btnRunAi" class="btn btn-primary btn-xs" type="button">开始分析</button>
+                  <button id="btnToggleAiPane" class="dock-btn" type="button" title="折叠/展开报告">▾</button>
+                </div>
+              </div>
+              <div class="ai-body">
+                <div id="aiHistoryBar" class="ai-history-bar hidden">
+                  <span id="aiReviewBadge" class="review-pill pending">待复核</span>
+                  <select id="aiHistorySelect"></select>
+                  <button id="btnOpenReportFromDetail" class="btn btn-outline btn-xs" type="button" title="在巡检报告中心复核与编辑正文">复核</button>
+                  <a id="btnDownloadAiDocx" class="btn btn-outline btn-xs hidden" target="_blank" rel="noopener" title="导出带标注图的 Word (.docx) 报告">Word</a>
+                  <button id="btnDeleteAiReport" class="btn btn-danger btn-xs hidden" type="button" title="删除当前查看的报告">删除</button>
+                </div>
+                <div id="aiDetectChips" class="detect-chips hidden"></div>
+                <div id="aiReportOutput" class="ai-output muted">点击“开始分析”执行目标检测并生成巡检报告。</div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </aside>
+      <button id="btnExpandRight" class="edge-restore-btn edge-right hidden" type="button" title="展开右侧详情面板">« 详情</button>
+    </section>
+  </main>
+
+  <!-- 巡检数据问答抽屉 -->
+  <aside id="aiChatDrawer" class="chat-drawer hidden">
+    <div id="aiChatDragHandle" class="drawer-head" title="按住可拖拽移动窗口">
+      <div>
+        <div class="drawer-title">巡检数据问答</div>
+        <div class="muted">基于当前检索范围与数据库报告统计汇总</div>
+      </div>
+      <button id="btnCloseAiChat" class="btn btn-ghost btn-xs" type="button">关闭</button>
+    </div>
+    <div class="chat-quick">
+      <button type="button" class="btn btn-outline btn-xs" data-q="总结当前巡检整体概况">巡检概况</button>
+      <button type="button" class="btn btn-outline btn-xs" data-q="对比各项目航高与数据规模">项目对比</button>
+      <button type="button" class="btn btn-outline btn-xs" data-q="汇总目标检测与桥梁病害统计">检测与病害</button>
+      <button type="button" class="btn btn-outline btn-xs" data-q="查看复核状态与异常待处置点位">异常复核</button>
+      <button type="button" class="btn btn-outline btn-xs" data-q="航高最高和最低是哪两张？">航高极值</button>
+    </div>
+    <div id="chatMessages" class="chat-messages">
+      <div class="chat-msg chat-bot">可查询当前筛选范围内的航飞概况、航高极值、指定照片编码（如 0051）或目标检测统计结果，点击返回编号可定位对应点位。</div>
+    </div>
+    <form id="chatForm" class="chat-input-row">
+      <input id="chatInput" type="text" placeholder="输入查询条件，如：第51张照片在哪里？" required />
+      <button class="btn btn-primary btn-sm" type="submit">发送</button>
+    </form>
+    <div class="float-resize-handle handle-nw" data-dir="nw" title="拖拽调整大小"></div>
+    <div class="float-resize-handle handle-se" data-dir="se" title="拖拽调整大小"></div>
+  </aside>
+
+  <!-- 统计分析仪表盘弹窗 -->
+  <div id="statsModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-stats resizable-modal">
+      <div class="modal-head">
+        <h2>巡检数据多维统计分析（点击柱条联动筛选）</h2>
+        <button id="btnCloseStats" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div id="statsOverviewCards" class="stats-kpi-grid"></div>
+      <div class="stats-charts-grid">
+        <div class="chart-card">
+          <div class="chart-title">按数据类型分布（点击筛选）</div>
+          <div id="chartByType" class="bar-chart"></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-title">按无人机设备分布（点击筛选）</div>
+          <div id="chartByDevice" class="bar-chart"></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-title">按相对航高区间分布（点击筛选）</div>
+          <div id="chartByAltitude" class="bar-chart"></div>
+        </div>
+        <div class="chart-card">
+          <div class="chart-title">按拍摄时间（分钟）分布</div>
+          <div id="chartByMinute" class="bar-chart"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 登录页面（极简清新双栏卡片风格） -->
+  <div id="loginModal" class="modal-backdrop login-backdrop">
+    <div class="login-card">
+      <aside class="login-visual">
+        <div class="login-brand">
+          <svg aria-hidden="true" width="34" height="34" viewBox="0 0 34 34" fill="none">
+            <rect width="34" height="34" rx="9" fill="#14735e" />
+            <path d="M11 11L23 23M23 11L11 23" stroke="white" stroke-width="2.1" stroke-linecap="round" />
+            <circle cx="10" cy="10" r="3" stroke="white" stroke-width="1.9" />
+            <circle cx="24" cy="10" r="3" stroke="white" stroke-width="1.9" />
+            <circle cx="10" cy="24" r="3" stroke="white" stroke-width="1.9" />
+            <circle cx="24" cy="24" r="3" stroke="white" stroke-width="1.9" />
+            <circle cx="17" cy="17" r="2.2" fill="white" />
+          </svg>
+          <span>DroneGIS</span>
+        </div>
+
+        <svg class="login-art" aria-hidden="true" viewBox="0 0 360 334" fill="none">
+          <!-- 柔和背景天空圆 -->
+          <circle cx="82" cy="70" r="22" fill="#f8fcf4" />
+
+          <!-- 极简等高线山脊 -->
+          <path d="M-8 188 L76 116 L124 150 L226 68 L368 182" stroke="#b3d8c9" stroke-width="1.4" />
+          <path d="M-8 202 L76 130 L124 164 L226 82 L368 196" stroke="#bfdECF" stroke-width="1.2" />
+          <path d="M-8 216 L76 144 L124 178 L226 96 L368 210" stroke="#cce5db" stroke-width="1.1" />
+
+          <!-- 地面水平基准网格线 -->
+          <line x1="0" y1="222" x2="360" y2="222" stroke="#c6e0d4" stroke-width="1.1" />
+          <line x1="0" y1="240" x2="360" y2="240" stroke="#c6e0d4" stroke-width="1.1" />
+          <line x1="0" y1="260" x2="360" y2="260" stroke="#c6e0d4" stroke-width="1.1" />
+          <line x1="0" y1="283" x2="360" y2="283" stroke="#c6e0d4" stroke-width="1.1" />
+          <line x1="0" y1="309" x2="360" y2="309" stroke="#c6e0d4" stroke-width="1.1" />
+
+          <!-- 无人机航摄扫描带（透视廊道） -->
+          <polygon points="154,158 206,158 308,334 52,334" fill="#ecf6f1" />
+          <line x1="146" y1="176" x2="214" y2="176" stroke="#9ac7b6" stroke-width="3.2" stroke-linecap="round" />
+          <line x1="134" y1="196" x2="226" y2="196" stroke="#9ac7b6" stroke-width="3.6" stroke-linecap="round" />
+          <line x1="120" y1="219" x2="240" y2="219" stroke="#93c1af" stroke-width="4.2" stroke-linecap="round" />
+          <line x1="103" y1="246" x2="257" y2="246" stroke="#8ebeaa" stroke-width="4.8" stroke-linecap="round" />
+          <line x1="84" y1="276" x2="276" y2="276" stroke="#8ebeaa" stroke-width="5.6" stroke-linecap="round" />
+          <line x1="62" y1="310" x2="298" y2="310" stroke="#8ebeaa" stroke-width="6.4" stroke-linecap="round" />
+
+          <!-- 航摄航带边界线 -->
+          <line x1="154" y1="158" x2="54" y2="334" stroke="#1f7762" stroke-width="3.2" stroke-linecap="round" />
+          <line x1="206" y1="158" x2="306" y2="334" stroke="#1f7762" stroke-width="3.2" stroke-linecap="round" />
+
+          <!-- 极简无人机轮廓与垂直测绘虚线 -->
+          <line x1="180" y1="133" x2="180" y2="270" stroke="#7cb09c" stroke-width="1.4" stroke-dasharray="3.5 4.5" />
+          <path d="M150 124 H210" stroke="#14735e" stroke-width="2.6" stroke-linecap="round" />
+          <rect x="171" y="119" width="18" height="10" rx="4" fill="#14735e" />
+          <line x1="143" y1="118" x2="161" y2="118" stroke="#14735e" stroke-width="2.2" stroke-linecap="round" />
+          <line x1="199" y1="118" x2="217" y2="118" stroke="#14735e" stroke-width="2.2" stroke-linecap="round" />
+          <line x1="152" y1="118" x2="152" y2="124" stroke="#14735e" stroke-width="2" />
+          <line x1="208" y1="118" x2="208" y2="124" stroke="#14735e" stroke-width="2" />
+
+          <!-- 目标检测定位框角标 -->
+          <path d="M74 266 V254 H86" stroke="#194f45" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M274 254 H286 V266" stroke="#194f45" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M74 286 V298 H86" stroke="#194f45" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M286 286 V298 H274" stroke="#194f45" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+
+          <!-- 关键航点与识别目标圆点 -->
+          <circle cx="94" cy="276" r="4.8" fill="#f8fffc" stroke="#196451" stroke-width="2.2" />
+          <circle cx="122" cy="276" r="4.8" fill="#f8fffc" stroke="#196451" stroke-width="2.2" />
+          <circle cx="238" cy="276" r="4.8" fill="#f8fffc" stroke="#196451" stroke-width="2.2" />
+          <circle cx="266" cy="276" r="4.8" fill="#f8fffc" stroke="#196451" stroke-width="2.2" />
+        </svg>
+      </aside>
+
+      <section class="login-panel">
+        <h1>无人机巡检数据管理</h1>
+        <p class="login-sub">请登录系统账号以访问航摄影像与巡检工作台。</p>
+
+        <form id="loginForm" class="login-form">
+          <div class="login-field">
+            <label for="loginUser">账号</label>
+            <input id="loginUser" type="text" required autocomplete="username" placeholder="输入系统账号" value="admin" />
+          </div>
+
+          <div class="login-field">
+            <label for="loginPass">密码</label>
+            <div class="login-pass-wrap">
+              <input id="loginPass" type="password" required autocomplete="current-password" placeholder="输入登录密码（或点下方快捷体验）" />
+              <button id="btnToggleLoginPass" class="login-pass-toggle" type="button">显示</button>
+            </div>
+          </div>
+
+          <button class="login-submit" type="submit">进入工作台</button>
+          <div id="loginError" class="login-error hidden" role="status" aria-live="polite"></div>
+        </form>
+
+        <footer class="login-footer">
+          <div class="login-footer-hint">
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <rect x="1.8" y="3.5" width="16.4" height="11" rx="2" />
+              <path d="M10 15V18M6 18H14" />
+            </svg>
+            <span>快捷体验账号</span>
+          </div>
+          <div class="quick-accounts login-quick-btns">
+            <button type="button" class="login-role-btn" data-u="admin" data-p="admin123">管理员</button>
+            <button type="button" class="login-role-btn" data-u="viewer" data-p="viewer123">普通用户</button>
+          </div>
+        </footer>
+      </section>
+    </div>
+  </div>
+
+  <!-- 管理员数据录入弹窗 -->
+  <div id="createModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide resizable-modal">
+      <div class="modal-head">
+        <h2>录入巡检数据</h2>
+        <button id="btnCloseCreate" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <form id="createForm" class="form-grid">
+        <label class="full-span">
+          <span>选择媒体文件（支持照片自动解析 XMP/EXIF 或无人机视频入库）</span>
+          <input id="cFile" type="file" accept=".jpg,.jpeg,.png,.mp4,.avi,.mov,.mkv,.webm" multiple required />
+        </label>
+        <label class="full-span">
+          <span>附带大疆视频航迹字幕 .SRT（可选，单视频上传时自动解析轨迹点并填充坐标）</span>
+          <input id="cTrackFile" type="file" accept=".srt" />
+        </label>
+        <div id="cMetaStatus" class="meta-detect-box full-span hidden"></div>
+        <label class="full-span">
+          <div class="label-row">
+            <span>所属巡检项目</span>
+            <button id="btnQuickNewProject" class="btn btn-link btn-xs" type="button">+ 新建项目</button>
+          </div>
+          <select id="cMissionId">
+            <option value="">未归属独立数据</option>
+          </select>
+        </label>
+        <label>
+          <span>数据类型</span>
+          <select id="cDataType">
+            <option value="">自动识别 / 手动确认</option>
+            <option value="ortho_photo">正射照片 (ortho_photo)</option>
+            <option value="oblique_photo">倾斜摄影照片 (oblique_photo)</option>
+            <option value="video">无人机视频 (video)</option>
+          </select>
+        </label>
+        <label>
+          <span>采集无人机（选图后按照片 EXIF 自动匹配）</span>
+          <select id="cDeviceId"><option value="">请选择设备</option></select>
+        </label>
+        <label>
+          <span>拍摄时间（原图留空自动读取 EXIF）</span>
+          <input id="cCaptureTime" type="datetime-local" step="0.001" />
+        </label>
+        <label>
+          <span>巡检人</span>
+          <input id="cInspector" type="text" placeholder="如 张三" required />
+        </label>
+        <label>
+          <span>WGS84 经度（原图自动识别）</span>
+          <input id="cLon" type="number" step="any" placeholder="如 112.9044837" />
+        </label>
+        <label>
+          <span>WGS84 纬度（原图自动识别）</span>
+          <input id="cLat" type="number" step="any" placeholder="如 27.85614486" />
+        </label>
+        <label>
+          <span>相对飞行高度 (m)</span>
+          <input id="cRelAlt" type="number" step="any" placeholder="缺失才用默认 120.0m；非正值须核对" />
+        </label>
+        <label>
+          <span>云台俯仰角 (°)</span>
+          <input id="cPitch" type="number" step="any" placeholder="正射 -90 / 倾斜 -45" />
+        </label>
+        <div id="createError" class="error-box full-span hidden"></div>
+        <div class="full-span modal-actions">
+          <button id="btnCancelCreate" class="btn btn-secondary" type="button">取消</button>
+          <button id="btnSubmitCreate" class="btn btn-primary" type="submit">校验并写入 SQL Server</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 新建巡检项目弹窗（支持建项时直接导入无人机视频） -->
+  <div id="projectModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide resizable-modal">
+      <div class="modal-head">
+        <h2>新建无人机巡检项目</h2>
+        <button id="btnCloseProject" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <form id="projectForm" class="form-grid">
+        <label class="full-span">
+          <span>项目 / 架次名称</span>
+          <input id="pName" type="text" placeholder="如 湘潭一桥_2026复检 / 图书馆巡检" required />
+        </label>
+        <label>
+          <span>巡检区域</span>
+          <input id="pArea" type="text" placeholder="如 湘潭一桥 / 湘大研究生院" required />
+        </label>
+        <label>
+          <span>默认采集设备</span>
+          <select id="pDeviceId" required></select>
+        </label>
+        <label>
+          <span>负责巡检员</span>
+          <input id="pInspector" type="text" placeholder="如 张三" required />
+        </label>
+        <label>
+          <span>接入来源</span>
+          <select id="pSourceType">
+            <option value="manual">本地手动录入</option>
+            <option value="dock">无人机机场自动回传</option>
+          </select>
+        </label>
+        <label class="full-span">
+          <span>导入项目视频（可选，支持 MP4 / AVI / MOV / MKV / WebM 多选）</span>
+          <input id="pVideoFiles" type="file" accept=".mp4,.avi,.mov,.mkv,.webm" multiple />
+        </label>
+        <div id="pVideoMetaRow" class="project-video-meta form-grid full-span hidden">
+          <div class="label-row full-span">
+            <span class="muted">视频默认定位坐标（WGS84，支持地图点击取点）</span>
+            <button id="btnPickProjectCoord" class="btn btn-outline btn-xs" type="button">地图取点</button>
+          </div>
+          <label>
+            <span>视频关联经度 (WGS84)</span>
+            <input id="pVideoLon" type="number" step="any" placeholder="如 112.8505" />
+          </label>
+          <label>
+            <span>视频关联纬度 (WGS84)</span>
+            <input id="pVideoLat" type="number" step="any" placeholder="如 27.8855" />
+          </label>
+          <label>
+            <span>相对航高 (m)</span>
+            <input id="pVideoAlt" type="number" step="any" value="80" />
+          </label>
+          <label>
+            <span>视频拍摄时间</span>
+            <input id="pVideoTime" type="datetime-local" step="1" />
+          </label>
+          <label class="checkbox-row full-span">
+            <input id="pVideoAutoDetect" type="checkbox" />
+            <span>项目创建并导入视频后，自动启动视频目标检测</span>
+          </label>
+        </div>
+        <div id="projectError" class="error-box full-span hidden"></div>
+        <div class="full-span modal-actions">
+          <button id="btnCancelProject" class="btn btn-secondary" type="button">取消</button>
+          <button id="btnSubmitProject" class="btn btn-primary" type="submit">创建项目</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 系统管理中心弹窗（项目 / 设备 / 用户 增删改查） -->
+  <div id="manageModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-manage resizable-modal">
+      <div class="modal-head">
+        <h2>系统管理中心</h2>
+        <button id="btnCloseManage" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div class="manage-tabs">
+        <button id="tabManageMissions" class="seg-btn active" type="button">项目管理</button>
+        <button id="tabManageDevices" class="seg-btn" type="button">无人机设备</button>
+        <button id="tabManageUsers" class="seg-btn" type="button">用户管理</button>
+      </div>
+
+      <div id="manageError" class="error-box hidden"></div>
+      <div id="manageSuccess" class="meta-detect-box ok hidden"></div>
+
+      <!-- Tab 1: 项目管理 -->
+      <div id="paneManageMissions" class="manage-pane">
+        <div class="manage-toolbar">
+          <span class="muted">可修改项目信息、导入大疆 RTK .MRK 航测曝光点，或安全删除项目</span>
+          <div class="label-actions">
+            <input id="missionMrkInput" type="file" accept=".mrk" class="hidden" />
+            <button id="btnManageNewProject" class="btn btn-primary btn-xs" type="button">+ 新建项目</button>
+          </div>
+        </div>
+        <form id="missionEditForm" class="inline-crud-form form-grid hidden">
+          <input id="mEditId" type="hidden" />
+          <label><span>项目名称</span><input id="mEditName" type="text" required /></label>
+          <label><span>巡检区域</span><input id="mEditArea" type="text" required /></label>
+          <label><span>默认设备</span><select id="mEditDeviceId" required></select></label>
+          <label><span>巡检人</span><input id="mEditInspector" type="text" required /></label>
+          <label>
+            <span>数据来源</span>
+            <select id="mEditSourceType">
+              <option value="manual">手动录入</option>
+              <option value="dock">机场自动</option>
+            </select>
+          </label>
+          <div class="inline-crud-actions">
+            <button class="btn btn-primary btn-xs" type="submit">保存项目修改</button>
+            <button id="btnCancelMissionEdit" class="btn btn-secondary btn-xs" type="button">取消</button>
+          </div>
+        </form>
+        <div class="manage-table-wrap">
+          <table class="manage-table">
+            <thead>
+              <tr><th>项目名称</th><th>区域</th><th>设备</th><th>数据量</th><th>起止时间</th><th>操作</th></tr>
+            </thead>
+            <tbody id="manageMissionsList"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 2: 无人机设备管理 -->
+      <div id="paneManageDevices" class="manage-pane hidden">
+        <form id="deviceForm" class="inline-crud-form form-grid">
+          <input id="dEditId" type="hidden" />
+          <label><span>设备型号（如大疆M30T）</span><input id="dModelName" type="text" required placeholder="输入无人机型号" /></label>
+          <label><span>机身序列号</span><input id="dSerialNumber" type="text" placeholder="选填" /></label>
+          <label><span>相机型号/序列号</span><input id="dCameraSn" type="text" placeholder="如 FC6310R / M3E" /></label>
+          <label><span>地图标注颜色</span><input id="dMarkerColor" type="color" value="#10b981" /></label>
+          <label class="full-span"><span>设备说明</span><input id="dDescription" type="text" placeholder="选填设备用途说明" /></label>
+          <div class="full-span inline-crud-actions">
+            <button id="btnDeviceSubmit" class="btn btn-primary btn-xs" type="submit">＋ 添加设备</button>
+            <button id="btnDeviceCancelEdit" class="btn btn-secondary btn-xs hidden" type="button">取消编辑</button>
+          </div>
+        </form>
+        <div class="manage-table-wrap">
+          <table class="manage-table">
+            <thead>
+              <tr><th>设备型号</th><th>标注色</th><th>相机/机身序列号</th><th>数据量</th><th>操作</th></tr>
+            </thead>
+            <tbody id="manageDevicesList"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 3: 系统用户管理 -->
+      <div id="paneManageUsers" class="manage-pane hidden">
+        <form id="userForm" class="inline-crud-form form-grid">
+          <input id="uEditId" type="hidden" />
+          <label><span>登录用户名</span><input id="uUsername" type="text" required placeholder="如 inspector01" /></label>
+          <label><span>真实姓名</span><input id="uRealName" type="text" required placeholder="如 李四" /></label>
+          <label>
+            <span>角色权限</span>
+            <select id="uRole">
+              <option value="user">普通用户（只读检索）</option>
+              <option value="admin">管理员（全量增删改查）</option>
+            </select>
+          </label>
+          <label><span>密码（编辑留空则不改）</span><input id="uPassword" type="password" placeholder="至少4位" /></label>
+          <label class="checkbox-row">
+            <input id="uActive" type="checkbox" checked />
+            <span>启用该账号</span>
+          </label>
+          <div class="inline-crud-actions">
+            <button id="btnUserSubmit" class="btn btn-primary btn-xs" type="submit">＋ 创建用户</button>
+            <button id="btnUserCancelEdit" class="btn btn-secondary btn-xs hidden" type="button">取消编辑</button>
+          </div>
+        </form>
+        <div class="manage-table-wrap">
+          <table class="manage-table">
+            <thead>
+              <tr><th>用户名</th><th>姓名</th><th>角色</th><th>状态</th><th>创建时间</th><th>操作</th></tr>
+            </thead>
+            <tbody id="manageUsersList"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 管理员编辑记录弹窗 -->
+  <div id="editModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide resizable-modal">
+      <div class="modal-head">
+        <h2>编辑巡检记录：<span id="editCodeTitle"></span></h2>
+        <button id="btnCloseEdit" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <form id="editForm" class="form-grid">
+        <label class="full-span">
+          <span>所属巡检项目</span>
+          <select id="eMissionId">
+            <option value="">未归属独立数据</option>
+          </select>
+        </label>
+        <label>
+          <span>数据类型</span>
+          <select id="eDataType" required>
+            <option value="ortho_photo">正射照片</option>
+            <option value="oblique_photo">倾斜摄影照片</option>
+            <option value="video">无人机视频</option>
+          </select>
+        </label>
+        <label>
+          <span>采集无人机</span>
+          <select id="eDeviceId" required></select>
+        </label>
+        <label>
+          <span>拍摄时间</span>
+          <input id="eCaptureTime" type="datetime-local" step="0.001" required />
+        </label>
+        <label>
+          <span>巡检人</span>
+          <input id="eInspector" type="text" required />
+        </label>
+        <label>
+          <span>WGS84 经度</span>
+          <input id="eLon" type="number" step="any" required />
+        </label>
+        <label>
+          <span>WGS84 纬度</span>
+          <input id="eLat" type="number" step="any" required />
+        </label>
+        <label>
+          <span>相对飞行高度 (m，须大于 0)</span>
+          <input id="eRelAlt" type="number" step="any" />
+        </label>
+        <label>
+          <span>云台俯仰角 (°)</span>
+          <input id="ePitch" type="number" step="any" />
+        </label>
+        <div id="editError" class="error-box full-span hidden"></div>
+        <div class="full-span modal-actions">
+          <button id="btnCancelEdit" class="btn btn-secondary" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">保存修改至 SQL Server</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 管理员批量修改选中点位弹窗 -->
+  <div id="batchEditModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide resizable-modal">
+      <div class="modal-head">
+        <h2>批量修改选中点位（<span id="batchEditCountHint">0 条</span>）</h2>
+        <button id="btnCloseBatchEdit" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <form id="batchEditForm" class="form-grid">
+        <label class="full-span">
+          <span>批量调整所属项目</span>
+          <select id="beMissionId">
+            <option value="__keep__">（保持原有项目不变）</option>
+            <option value="__unassign__">移出项目（设为未归属独立数据）</option>
+          </select>
+        </label>
+        <label>
+          <span>批量修改采集设备</span>
+          <select id="beDeviceId">
+            <option value="__keep__">（保持原有设备不变）</option>
+          </select>
+        </label>
+        <label>
+          <span>批量修改数据类型</span>
+          <select id="beDataType">
+            <option value="__keep__">（保持原有类型不变）</option>
+            <option value="ortho_photo">正射照片</option>
+            <option value="oblique_photo">倾斜摄影照片</option>
+            <option value="video">无人机视频</option>
+          </select>
+        </label>
+        <label>
+          <span>批量修改巡检人（留空不变）</span>
+          <input id="beInspector" type="text" placeholder="留空表示不修改" />
+        </label>
+        <label>
+          <span>批量统一相对航高 m（留空不变）</span>
+          <input id="beRelAlt" type="number" step="any" placeholder="留空表示不修改" />
+        </label>
+        <div id="batchEditError" class="error-box full-span hidden"></div>
+        <div class="full-span modal-actions">
+          <button id="btnCancelBatchEdit" class="btn btn-secondary" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">执行批量更新</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 巡检报告中心（单点报告台账复核 + 项目/范围综合巡检报告） -->
+  <div id="reportCenterModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-report-center resizable-modal">
+      <div class="modal-head">
+        <h2>巡检报告中心</h2>
+        <button id="btnCloseReportCenter" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div class="rc-top-row">
+        <div class="manage-tabs" style="margin-bottom:0;">
+          <button id="tabRcList" class="seg-btn active" type="button">单点报告台账与复核</button>
+          <button id="tabRcMission" class="seg-btn" type="button">项目 / 范围综合巡检报告</button>
+        </div>
+        <div id="rcStatusSummary" class="rc-status-summary"></div>
+      </div>
+
+      <!-- Tab 1: 单点报告台账与复核 -->
+      <div id="paneRcList" class="rc-pane">
+        <div class="rc-filter-bar">
+          <select id="rcMissionFilter"><option value="all">全部项目</option></select>
+          <select id="rcTypeFilter">
+            <option value="all">全部报告类型</option>
+            <option value="report">巡检报告</option>
+            <option value="missed_check">漏检误检复核</option>
+            <option value="crowd">人流评估</option>
+            <option value="parking">违停核查</option>
+          </select>
+          <select id="rcStatusFilter">
+            <option value="all">全部复核状态</option>
+            <option value="待复核">待复核</option>
+            <option value="正常">正常</option>
+            <option value="异常待处置">异常待处置</option>
+            <option value="已复核归档">已复核归档</option>
+          </select>
+          <input id="rcKeyword" type="text" placeholder="搜索编码 / 文件名 / 区域 / 复核意见" />
+          <button id="btnRcRefresh" class="btn btn-primary btn-xs" type="button">筛选</button>
+        </div>
+        <div class="rc-split">
+          <div class="rc-table-pane">
+            <table class="manage-table">
+              <thead>
+                <tr><th>点位 / 项目</th><th>类型 / 目标</th><th>复核状态</th><th>时间</th><th>操作</th></tr>
+              </thead>
+              <tbody id="rcReportTableBody"></tbody>
+            </table>
+          </div>
+          <div class="rc-detail-pane">
+            <div id="rcDetailEmpty" class="detail-empty">在左侧选择一份巡检报告，即可双图对照查看、人工复核编辑并导出 Word / PDF。</div>
+            <div id="rcDetailBody" class="rc-detail-body hidden">
+              <div class="rc-detail-head">
+                <div>
+                  <strong id="rcDetCode"></strong>
+                  <div id="rcDetMeta" class="muted"></div>
+                </div>
+                <div class="rc-detail-actions">
+                  <button id="btnRcLocate" class="btn btn-outline btn-xs" type="button">定位点位</button>
+                  <a id="linkRcSingleDocx" class="btn btn-primary btn-xs" target="_blank" rel="noopener">导出Word</a>
+                  <button id="btnRcPrintSingle" class="btn btn-secondary btn-xs" type="button">打印 / PDF</button>
+                  <button id="btnRcDeleteSingle" class="btn btn-danger btn-xs hidden" type="button">删除</button>
+                </div>
+              </div>
+              <div id="rcImgPair" class="rc-img-pair hidden">
+                <a id="rcRawLink" class="rc-img-card" target="_blank" rel="noopener">
+                  <span>原始航拍影像</span>
+                  <img id="rcRawImg" alt="原图" />
+                </a>
+                <a id="rcDetLink" class="rc-img-card" target="_blank" rel="noopener">
+                  <span>目标检测标注图</span>
+                  <img id="rcDetImg" alt="检测标注图" />
+                </a>
+              </div>
+              <div id="rcDetChips" class="detect-chips hidden"></div>
+              <form id="rcReviewForm" class="rc-review-form">
+                <div class="rc-review-grid">
+                  <label>
+                    <span>复核状态</span>
+                    <select id="rcEditStatus">
+                      <option value="待复核">待复核</option>
+                      <option value="正常">正常</option>
+                      <option value="异常待处置">异常待处置</option>
+                      <option value="已复核归档">已复核归档</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>复核人</span>
+                    <input id="rcEditReviewer" type="text" placeholder="填写复核人员姓名" />
+                  </label>
+                  <label class="full-span">
+                    <span>人工复核与处置意见</span>
+                    <input id="rcEditNote" type="text" placeholder="例如：确认路边存在2辆占道车辆，已通知物业处置" />
+                  </label>
+                </div>
+                <div class="rc-md-header">
+                  <span>报告正文内容</span>
+                  <div class="label-actions">
+                    <button id="btnRcToggleMdEdit" class="btn btn-outline btn-xs" type="button">编辑正文</button>
+                    <button id="btnRcSaveReview" class="btn btn-primary btn-xs" type="submit">保存复核修改</button>
+                  </div>
+                </div>
+                <div id="rcMdPreview" class="ai-output rc-md-box"></div>
+                <textarea id="rcEditMarkdown" class="rc-md-textarea hidden" rows="7"></textarea>
+              </form>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: 项目/范围综合巡检报告 -->
+      <div id="paneRcMission" class="rc-pane hidden">
+        <div class="rc-mission-bar">
+          <select id="rcScopeSelect">
+            <option value="__current__">当前地图筛选范围</option>
+          </select>
+          <select id="rcBatchModelId" title="批量检测模型">
+            <option value="visdrone">人车交通 (VisDrone)</option>
+          </select>
+          <select id="rcBatchTaskType" title="批量检测报告类型">
+            <option value="report">巡检报告</option>
+            <option value="missed_check">漏检/误检复核</option>
+            <option value="crowd">人流密度评估</option>
+            <option value="parking">违停车辆核查</option>
+          </select>
+          <button id="btnBuildMissionReport" class="btn btn-primary btn-xs" type="button">生成综合报告预览</button>
+          <button id="btnBatchAnalyzeMission" class="btn btn-outline btn-xs" type="button">批量检测未检照片</button>
+        </div>
+
+        <div id="rcBatchProgressBox" class="vv-progress-box hidden">
+          <div class="vv-spinner"></div>
+          <div style="flex:1;min-width:0;">
+            <div id="rcBatchProgressText" class="vv-progress-title">正在批量检测航拍照片...</div>
+            <div class="rc-progress-track"><div id="rcBatchProgressFill" class="rc-progress-fill" style="width:0%"></div></div>
+          </div>
+          <button id="btnStopBatchAnalyze" class="btn btn-danger btn-xs" type="button">停止检测</button>
+        </div>
+
+        <div id="rcMissionEmpty" class="detail-empty">选择项目或当前筛选范围，点击“生成综合报告预览”汇总航线、影像与目标检测成果，并支持一键导出正式 Word / PDF 报告。</div>
+        <div id="rcMissionResult" class="rc-mission-result hidden">
+          <div class="rc-mission-meta-form">
+            <label>
+              <span>综合报告标题</span>
+              <input id="rcMissionTitle" type="text" />
+            </label>
+            <label>
+              <span>复核签发人</span>
+              <input id="rcMissionReviewer" type="text" placeholder="如 系统管理员" />
+            </label>
+            <label>
+              <span>综合处置与整改意见</span>
+              <input id="rcMissionReviewNote" type="text" placeholder="选填，将写入 Word/PDF 签发栏" />
+            </label>
+            <div class="rc-mission-export-actions">
+              <button id="btnExportMissionDocx" class="btn btn-primary btn-sm" type="button">导出综合 Word 报告</button>
+              <button id="btnPrintMissionReport" class="btn btn-outline btn-sm" type="button">打印 / 导出 PDF</button>
+            </div>
+          </div>
+          <div id="rcMissionKpis" class="vv-stats-grid"></div>
+          <div class="rc-mission-tables">
+            <div class="chart-card">
+              <div class="chart-title">影像数据构成</div>
+              <div id="rcMissionTypeTable"></div>
+            </div>
+            <div class="chart-card">
+              <div class="chart-title">目标识别分类汇总</div>
+              <div id="rcMissionDetTable"></div>
+            </div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-title">重点点位影像对照（点击“定位”跳转地图）</div>
+            <div id="rcMissionHotspots" class="rc-hotspot-grid"></div>
+          </div>
+          <div class="chart-card">
+            <div class="chart-title">综合巡检结论与建议（导出前可直接修改）</div>
+            <textarea id="rcMissionMarkdown" class="rc-md-textarea" rows="7"></textarea>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 无人机视频目标检测弹窗 -->
+  <div id="videoVisionModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-vision resizable-modal">
+      <div class="modal-head">
+        <h2>无人机视频目标检测</h2>
+        <button id="btnCloseVideoVision" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div id="vvStatusBanner" class="meta-detect-box">正在检查目标检测模型状态...</div>
+      <form id="videoVisionForm" class="vv-upload-row">
+        <input id="vvFile" type="file" accept=".mp4,.avi,.mov,.mkv,.webm" required />
+        <select id="vvModelId" title="选择检测模型">
+          <option value="visdrone">人车交通 (VisDrone)</option>
+        </select>
+        <select id="vvImgsz" title="推理输入尺寸">
+          <option value="416">416 px（快速）</option>
+          <option value="640" selected>640 px（标准）</option>
+          <option value="960">960 px（高清）</option>
+          <option value="1280">1280 px（精细）</option>
+        </select>
+        <button id="btnStartVideoJob" class="btn btn-primary" type="submit">开始检测</button>
+      </form>
+      <div id="vvError" class="error-box hidden"></div>
+      <div id="vvJobsBar" class="vv-jobs-bar hidden"></div>
+      <div id="vvProgressBox" class="vv-progress-box hidden">
+        <div class="vv-spinner"></div>
+        <div style="flex:1;min-width:0;">
+          <div id="vvProgressTitle" class="vv-progress-title">正在执行视频目标检测...</div>
+          <div id="vvProgressSub" class="muted">检测完成后自动生成原视频与带框检测结果对比及 Word 报告</div>
+        </div>
+        <button id="btnCancelVideoJob" class="btn btn-danger btn-xs" type="button">取消检测</button>
+      </div>
+      <div id="vvResultBox" class="vv-result-box hidden">
+        <div class="vv-stats-grid">
+          <div class="kpi-card"><div class="kpi-val" id="vvStatFrames">0</div><div class="kpi-lbl">处理帧数</div></div>
+          <div class="kpi-card"><div class="kpi-val kpi-blue" id="vvStatBoxes">0</div><div class="kpi-lbl">累计检测目标框</div></div>
+          <div class="kpi-card"><div class="kpi-val kpi-green" id="vvStatInferFps">0</div><div class="kpi-lbl">模型推理 FPS</div></div>
+          <div class="kpi-card"><div class="kpi-val kpi-amber" id="vvStatProcFps">0</div><div class="kpi-lbl">综合处理 FPS</div></div>
+        </div>
+        <div class="vv-controls-row">
+          <button id="btnVvSyncPlay" class="btn btn-primary btn-sm" type="button">同步播放</button>
+          <button id="btnVvSyncReset" class="btn btn-secondary btn-sm" type="button">重头对齐</button>
+          <a id="linkVvDownloadDet" class="btn btn-outline btn-sm" target="_blank" rel="noopener">下载检测视频</a>
+          <a id="linkVvDownloadDocx" class="btn btn-outline btn-sm hidden" target="_blank" rel="noopener">导出Word报告</a>
+        </div>
+        <div class="vv-video-grid">
+          <div class="vv-video-card">
+            <div class="vv-video-label">原始视频</div>
+            <video id="vvOrigVideo" controls playsinline preload="metadata"></video>
+          </div>
+          <div class="vv-video-card">
+            <div class="vv-video-label">目标检测结果</div>
+            <video id="vvDetVideo" controls playsinline preload="metadata"></video>
+          </div>
+        </div>
+        <div class="vv-review-card">
+          <div class="vv-video-label">检测结果摘要</div>
+          <div id="vvReviewOutput" class="vv-review-text"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 三维实景模型热替换 / 上传管理弹窗（支持大疆智图 / ContextCapture / Metashape 导出 .glb/.gltf） -->
+  <div id="model3dModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide resizable-modal">
+      <div class="modal-head">
+        <h2>三维实景模型管理与真实模型替换</h2>
+        <button id="btnCloseModel3d" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div class="meta-detect-box ok" style="margin:0 16px 10px;">
+        当前已内置<strong>湘潭大学（研究生院片区）</strong>概念三维模型（标准 glTF 2.0 <code>.glb</code>）。后期使用大疆智图 / ContextCapture / Metashape 生成真实无人机影像三维模型并导出为 <code>.glb</code> / <code>.gltf</code> 后，可直接在此上传热替换并按锚点经纬度与航线精准对齐。
+      </div>
+      <form id="model3dUploadForm" class="form-grid" style="padding:0 16px 12px;">
+        <label class="full-span">
+          <span>选择真实三维模型文件（标准 glTF 2.0：.glb / .gltf）</span>
+          <input id="m3dFile" type="file" accept=".glb,.gltf" required />
+        </label>
+        <label>
+          <span>模型名称</span>
+          <input id="m3dName" type="text" placeholder="如 湘潭大学_2026实景航测三维" required />
+        </label>
+        <label>
+          <span>覆盖区域</span>
+          <input id="m3dRegion" type="text" value="湘潭大学" />
+        </label>
+        <label>
+          <span>锚点经度 (WGS84)</span>
+          <input id="m3dLon" type="number" step="any" value="112.8502" />
+        </label>
+        <label>
+          <span>锚点纬度 (WGS84)</span>
+          <input id="m3dLat" type="number" step="any" value="27.8855" />
+        </label>
+        <label>
+          <span>缩放比例 (Scale)</span>
+          <input id="m3dScale" type="number" step="any" value="1.0" />
+        </label>
+        <label>
+          <span>水平偏航旋转 (°)</span>
+          <input id="m3dRotY" type="number" step="any" value="0" />
+        </label>
+        <div id="model3dError" class="error-box full-span hidden"></div>
+        <div class="full-span modal-actions">
+          <button id="btnCancelModel3d" class="btn btn-secondary" type="button">取消</button>
+          <button id="btnSubmitModel3d" class="btn btn-primary" type="submit">上传并替换当前三维实景</button>
+        </div>
+      </form>
+      <div style="padding:0 16px 14px;">
+        <div class="panel-title" style="margin-bottom:6px;">已注册三维模型列表</div>
+        <div class="manage-table-wrap" style="max-height:170px;">
+          <table class="manage-table">
+            <thead><tr><th>模型名称</th><th>区域</th><th>大小</th><th>操作</th></tr></thead>
+            <tbody id="model3dListBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 大疆 3D Tiles (tileset.json) 压缩包上传与远程 URL 挂载弹窗 -->
+  <div id="tiles3dModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-wide resizable-modal">
+      <div class="modal-head">
+        <h2>大疆 3D Tiles (tileset.json) 管理与导入</h2>
+        <button id="btnCloseTiles3d" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div class="meta-detect-box ok" style="margin:0 16px 10px;">
+        支持直接导入<strong>大疆智图 (DJI Terra) / ContextCapture</strong> 导出的 3D Tiles（包含 <code>tileset.json</code> 与 <code>.b3dm/.pnts</code> 的 <code>.zip</code> 包），或直接挂载局域网/公网 <code>tileset.json</code> URL；内置湘潭大学本地标准 3D Tiles 与 2 套互联网公开实景样本。
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:0 16px 10px;">
+        <form id="tiles3dZipForm" class="inline-crud-form form-grid" style="margin:0;">
+          <div class="full-span panel-title">方式一：上传大疆智图 3D Tiles (.zip)</div>
+          <label class="full-span">
+            <span>选择含 tileset.json 的 .zip 压缩包</span>
+            <input id="t3dZipFile" type="file" accept=".zip" required />
+          </label>
+          <label>
+            <span>场景名称</span>
+            <input id="t3dZipName" type="text" placeholder="如 湘潭大学_大疆智图倾斜" required />
+          </label>
+          <label>
+            <span>高程偏移 (m)</span>
+            <input id="t3dZipHeight" type="number" step="0.5" value="0" />
+          </label>
+          <div class="full-span">
+            <button id="btnSubmitTiles3dZip" class="btn btn-primary btn-xs" type="submit">解压托管并加载</button>
+          </div>
+        </form>
+
+        <form id="tiles3dUrlForm" class="inline-crud-form form-grid" style="margin:0;">
+          <div class="full-span panel-title">方式二：挂载远程 / 局域网 tileset.json URL</div>
+          <label class="full-span">
+            <span>tileset.json 地址</span>
+            <input id="t3dUrlInput" type="url" placeholder="https://.../tileset.json" required />
+          </label>
+          <label>
+            <span>场景名称</span>
+            <input id="t3dUrlName" type="text" placeholder="如 湘潭大学倾斜摄影服务" required />
+          </label>
+          <label>
+            <span>高程偏移 (m)</span>
+            <input id="t3dUrlHeight" type="number" step="0.5" value="0" />
+          </label>
+          <div class="full-span">
+            <button id="btnSubmitTiles3dUrl" class="btn btn-primary btn-xs" type="submit">挂载并加载</button>
+          </div>
+        </form>
+      </div>
+      <div id="tiles3dError" class="error-box hidden" style="margin:0 16px 8px;"></div>
+      <div style="padding:0 16px 14px;">
+        <div class="panel-title" style="margin-bottom:6px;">已注册 3D Tiles 数据源列表</div>
+        <div class="manage-table-wrap" style="max-height:170px;">
+          <table class="manage-table">
+            <thead><tr><th>名称 / 地址</th><th>来源</th><th>高程偏移</th><th>操作</th></tr></thead>
+            <tbody id="tiles3dListBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 双图卷帘对比灯箱（原图 vs 检测图 / 多期对比） -->
+  <div id="compareModal" class="lightbox-backdrop hidden">
+    <div class="lightbox-toolbar">
+      <span id="compareTitle">双图卷帘对比</span>
+      <div class="lightbox-actions">
+        <span class="muted" style="color:#cbd5e1;">拖动下方滑块对比两张影像细节</span>
+        <button id="btnCloseCompare" class="btn btn-danger btn-sm" type="button">关闭 (ESC)</button>
+      </div>
+    </div>
+    <div class="compare-stage">
+      <div class="compare-frame">
+        <img id="compareRightImg" class="compare-img" alt="右侧影像" />
+        <div id="compareOverlayWrap" class="compare-overlay-wrap">
+          <img id="compareLeftImg" class="compare-img" alt="左侧影像" />
+        </div>
+        <div id="compareDivider" class="compare-divider"></div>
+        <span id="compareLeftLabel" class="compare-badge compare-badge-left">左侧影像</span>
+        <span id="compareRightLabel" class="compare-badge compare-badge-right">右侧影像</span>
+      </div>
+      <input id="compareSlider" class="compare-slider" type="range" min="0" max="100" value="50" />
+    </div>
+  </div>
+
+  <!-- 高清看图灯箱 -->
+  <div id="lightboxModal" class="lightbox-backdrop hidden">
+    <div class="lightbox-toolbar">
+      <span id="lightboxTitle"></span>
+      <div class="lightbox-actions">
+        <button id="btnLightPrev" class="btn btn-ghost btn-sm" type="button">上一张</button>
+        <button id="btnLightNext" class="btn btn-ghost btn-sm" type="button">下一张</button>
+        <a id="lightboxOrigLink" class="btn btn-primary btn-sm" target="_blank" rel="noopener">新标签页打开原图</a>
+        <button id="btnCloseLightbox" class="btn btn-danger btn-sm" type="button">关闭 (ESC)</button>
+      </div>
+    </div>
+    <img id="lightboxImg" class="lightbox-img" alt="高清放大预览" />
+  </div>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="./cloud-demo-shim.js"></script>
+  <script type="module" src="./app.js"></script>
+
+  <!-- 移动端底部快捷切换栏（仅手机/窄屏显示） -->
+  <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="移动端快捷切换">
+    <button type="button" class="mnav-btn active" data-mpane="map">地图/3D</button>
+    <button type="button" class="mnav-btn" data-mpane="list">点位检索</button>
+    <button type="button" class="mnav-btn" data-mpane="detail">影像/AI</button>
+    <button type="button" class="mnav-btn" data-mpane="stats">统计</button>
+    <button type="button" class="mnav-btn" data-mpane="chat">问答</button>
+  </nav>
+</body>
+</html>

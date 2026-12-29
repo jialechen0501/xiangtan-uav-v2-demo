@@ -1,0 +1,43 @@
+{
+  "active_tileset_id": "xtu_tileset_local",
+  "tilesets": [
+    {
+      "id": "xtu_tileset_local",
+      "name": "湘潭大学（研究生院）标准 3D Tiles 场景",
+      "region": "湘潭大学研究生院",
+      "source_type": "local",
+      "is_builtin": true,
+      "description": "标准 OGC 3D Tiles 1.0 (tileset.json + tile_0.b3dm，WGS84 ECEF 精确锚定，与大疆智图格式一致)",
+      "url": "/tiles3d/xtu_tileset/tileset.json",
+      "height_offset_m": 0.0,
+      "maximum_screen_space_error": 16,
+      "anchor": {
+        "longitude": 112.8502,
+        "latitude": 27.8855,
+        "base_elevation_m": 39.0
+      }
+    },
+    {
+      "id": "cesium_lod_online",
+      "name": "Cesium 官方多级 LOD 3D Tiles 样本（在线）",
+      "region": "互联网公开测试样本 (GitHub)",
+      "source_type": "remote",
+      "is_builtin": true,
+      "description": "CesiumGS/3d-tiles-samples 标准 1.0 多级细节 .b3dm 倾斜/建筑瓦片样本（验证在线流式加载）",
+      "url": "https://raw.githubusercontent.com/CesiumGS/3d-tiles-samples/main/1.0/TilesetWithDiscreteLOD/tileset.json",
+      "height_offset_m": 0.0,
+      "maximum_screen_space_error": 16
+    },
+    {
+      "id": "citydb_textured_online",
+      "name": "欧洲带实景纹理城市 3D Tiles 1.1 样本（在线）",
+      "region": "互联网公开测试样本 (GitHub)",
+      "source_type": "remote",
+      "is_builtin": true,
+      "description": "bertt/cesium_3dtiles_samples 真实带纹理城市三维瓦片（验证 3D Tiles 1.1 流式渲染）",
+      "url": "https://raw.githubusercontent.com/bertt/cesium_3dtiles_samples/master/samples/1.1/3dcitydb_textures_delfshaven/tileset.json",
+      "height_offset_m": 0.0,
+      "maximum_screen_space_error": 16
+    }
+  ]
+}
