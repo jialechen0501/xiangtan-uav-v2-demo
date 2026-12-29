@@ -133,7 +133,7 @@
       }
     });
 
-    return {
+    const summary = {
       total: rows.length,
       ortho_count: byTypeMap.ortho_photo || 0,
       oblique_count: byTypeMap.oblique_photo || 0,
@@ -142,6 +142,11 @@
       min_altitude: minAlt ?? 0,
       max_altitude: maxAlt ?? 0,
       track_length_m: Math.round(trackLen),
+      track_length_km: Number((trackLen / 1000).toFixed(2)),
+    };
+    return {
+      summary,
+      ...summary,
       by_type: Object.entries(byTypeMap).map(([k, v]) => ({ data_type: k, label: typeLabel[k] || k, count: v })),
       by_device: Object.values(byDevMap),
       altitude_bins: buckets.map((b) => ({ label: b.label, count: b.count, min_alt: b.min, max_alt: b.max })),
