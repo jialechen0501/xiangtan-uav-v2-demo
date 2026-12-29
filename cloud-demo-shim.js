@@ -303,7 +303,9 @@
     if (path === "/api/vision/status") {
       return jsonResp({ available: true, mode: "cloud_demo", active_models: data.vision_models.length, message: "云端演示视觉引擎就绪" });
     }
-    if (path === "/api/vision/models") return jsonResp(data.vision_models);
+    if (path === "/api/vision/models") {
+      return jsonResp((data.vision_models || []).map((m) => ({ ...m, weights_exists: true, available: true })));
+    }
     if (path === "/api/vision/video/jobs" && method === "GET") return jsonResp([]);
 
     // 3D 模型与 3D Tiles
