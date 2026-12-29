@@ -50,6 +50,7 @@
       <button id="btnOpenReports" class="btn btn-outline-dark" type="button" title="单点报告台账、人工复核与项目综合巡检报告">巡检报告</button>
       <button id="btnToggleAiChat" class="btn btn-outline-dark" type="button">问答</button>
       <button id="btnOpenVideoVision" class="btn btn-outline-dark" type="button" title="无人机视频目标检测与双画面对比">视频检测</button>
+      <button id="btnOpenLiveInfer" class="btn btn-primary" type="button" style="background:linear-gradient(135deg,#0d9488,#0284c7);border-color:#38bdf8;" title="手机/电脑上传任意新照片，浏览器端直接跑真实 YOLOv8 ONNX 推理">📷 传新图推理</button>
       <button id="btnOpenManage" class="btn btn-outline-dark hidden" type="button">管理</button>
       <button id="btnOpenCreate" class="btn btn-primary hidden" type="button">+ 录入</button>
       <span id="userBadge" class="user-badge">未登录</span>
@@ -1339,15 +1340,68 @@
 
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
+  <script src="./browser-onnx-yolo.js"></script>
   <script src="./cloud-demo-shim.js"></script>
   <script type="module" src="./app.js"></script>
+
+  <!-- 浏览器端 ONNX 实时上传新图推理弹窗（手机/电脑免服务器真实跑 YOLO） -->
+  <div id="liveInferModal" class="modal-backdrop hidden" style="z-index:2200;">
+    <div class="modal-card modal-wide" style="max-width:780px;">
+      <div class="modal-head">
+        <h2>📷 上传任意新图 · 浏览器端真实 YOLO 实时推理</h2>
+        <button id="btnCloseLiveInfer" class="btn btn-ghost btn-sm" type="button">关闭</button>
+      </div>
+      <div style="padding:10px 14px;display:flex;flex-direction:column;gap:10px;max-height:78dvh;overflow-y:auto;">
+        <div class="meta-detect-box ok" style="margin:0;font-size:12px;">
+          基于 <strong>ONNX Runtime Web</strong> 直接在你的手机/电脑浏览器本地运行真实 <strong>YOLOv8</strong> 权重（零服务器、照片不出本机）。首次选择某模型时会自动下载缓存约 12MB 权重，随后每张仅需 1~3 秒。
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;align-items:end;">
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;">
+            <span>选择 / 拍摄图片（JPG / PNG）</span>
+            <input id="liFileInput" type="file" accept="image/*" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;">
+            <span>选择推理模型</span>
+            <select id="liModelSelect">
+              <option value="concrete_defect">桥梁混凝土病害 (YOLOv8n-Seg · 12.6MB)</option>
+              <option value="visdrone">航拍人车交通 (YOLOv8n-VisDrone · 11.7MB)</option>
+              <option value="surface_crack">路面/桥面表面裂缝 (YOLOv8n · 11.7MB)</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;">
+            <span>置信度阈值：<b id="liConfVal">0.25</b></span>
+            <input id="liConfSlider" type="range" min="0.10" max="0.80" step="0.05" value="0.25" />
+          </label>
+          <button id="btnRunLiveInfer" class="btn btn-primary" type="button" style="height:36px;">开始实时推理</button>
+        </div>
+
+        <div id="liStatusBar" class="muted" style="font-size:12px;background:#f1f5f9;padding:6px 10px;border-radius:6px;">
+          请选择一张本地或手机相册图片，点击「开始实时推理」。
+        </div>
+
+        <div id="liResultArea" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between;">
+            <div id="liChips" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button id="btnLiToggleView" class="btn btn-outline btn-xs" type="button">切换原图 / 标注图</button>
+              <button id="btnLiDownload" class="btn btn-outline btn-xs" type="button">保存标注图</button>
+              <button id="btnLiAddToMap" class="btn btn-primary btn-xs" type="button">加入地图点位</button>
+            </div>
+          </div>
+          <div style="background:#0f172a;border-radius:8px;overflow:hidden;text-align:center;max-height:48dvh;display:flex;align-items:center;justify-content:center;">
+            <img id="liPreviewImg" alt="实时推理结果" style="max-width:100%;max-height:48dvh;object-fit:contain;" />
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- 移动端底部快捷切换栏（仅手机/窄屏显示） -->
   <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="移动端快捷切换">
     <button type="button" class="mnav-btn active" data-mpane="map">地图/3D</button>
-    <button type="button" class="mnav-btn" data-mpane="list">点位检索</button>
+    <button type="button" class="mnav-btn" data-mpane="list">点位列表</button>
     <button type="button" class="mnav-btn" data-mpane="detail">影像/AI</button>
-    <button type="button" class="mnav-btn" data-mpane="stats">统计</button>
+    <button type="button" class="mnav-btn mnav-live" data-mpane="live">📷传图推理</button>
     <button type="button" class="mnav-btn" data-mpane="chat">问答</button>
   </nav>
 </body>

@@ -15,6 +15,18 @@
     sessionStorage.setItem("uav_token", DEMO_TOKEN_ADMIN);
   }
 
+  // 内存中保存用户本次上传的本地图片 ObjectURL / DataURL，支持直接显示与实时 ONNX 推理
+  const uploadedMediaMap = new Map(); // relPath -> dataUrl
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(String(fr.result || ""));
+      fr.onerror = () => reject(new Error("读取图片失败"));
+      fr.readAsDataURL(file);
+    });
+  }
+
   let dbPromise = null;
   let db = null;
   let aiCache = {};
@@ -383,11 +395,33 @@
       const rec = data.records.find((r) => r.record_code === code);
       if (!rec) return jsonResp(null, "未找到巡检点位", 404, 404);
       const modelMeta = data.vision_models.find((m) => m.id === modelId) || data.vision_models[0];
-      const cached = aiCache[`${code}|${modelId}`];
-      const detPath = cached?.detected_image_path || rec.media_path;
-      const totalDet = Number(cached?.total ?? 0);
-      const countsCn = cached?.counts_cn || {};
-      const maxConf = Number(cached?.max_conf ?? 0);
+      let cached = aiCache[`${code}|${modelId}`];
+      let detPath = cached?.detected_image_path || rec.media_path;
+      let totalDet = Number(cached?.total ?? 0);
+      let countsCn = cached?.counts_cn || {};
+      let maxConf = Number(cached?.max_conf ?? 0);
+      let inferNote = "";
+
+      // 若为用户新上传图片（不在预计算缓存中），自动调用浏览器端 ONNX Runtime Web 执行真实 YOLO 推理！
+      if (!cached && window.BrowserOnnxYolo) {
+        const srcUrl = uploadedMediaMap.get(rec.media_path) || `./media/${rec.media_path}`;
+        const onnxRes = await window.BrowserOnnxYolo.infer(srcUrl, modelId, { conf: 0.25 });
+        const detRel = `uploaded_det/${modelId}_${code}_${Date.now()}.jpg`;
+        uploadedMediaMap.set(detRel, onnxRes.annotated_data_url);
+        detPath = detRel;
+        totalDet = onnxRes.total;
+        countsCn = onnxRes.counts_cn;
+        maxConf = onnxRes.max_conf;
+        inferNote = `（浏览器端 ONNX 真实实时推理，耗时 ${(onnxRes.elapsed_ms / 1000).toFixed(2)}s）`;
+        aiCache[`${code}|${modelId}`] = {
+          record_code: code,
+          model_id: modelId,
+          detected_image_path: detRel,
+          total: totalDet,
+          max_conf: maxConf,
+          counts_cn: countsCn,
+        };
+      }
       const detSummary = { total: totalDet, counts_cn: countsCn };
       const breakdown =
         totalDet > 0
@@ -414,7 +448,7 @@
         detected_image_path: detPath,
         detection_summary: detSummary,
         report_markdown:
-          `### ${rec.record_code} 实拍影像目标检测分析报告\n\n` +
+          `### ${rec.record_code} 实拍影像目标检测分析报告${inferNote}\n\n` +
           `- **检测模型**：${modelMeta?.name || modelId}\n` +
           `- **检出目标总数**：**${totalDet}** 个（${breakdown}）\n` +
           (maxConf > 0 ? `- **最高置信度**：**${(maxConf * 100).toFixed(1)}%**\n` : "") +
@@ -476,6 +510,62 @@
       return jsonResp(answerChat(body.question, body.filters || {}, data));
     }
 
+    // 支持「+ 录入」弹窗在云端浏览器内解析并添加新照片，随后可直接触发实时 ONNX 推理
+    if (path === "/api/media/inspect" && method === "POST") {
+      const fd = options.body instanceof FormData ? options.body : null;
+      const f = fd ? fd.get("file") : null;
+      return jsonResp({
+        file_name: f?.name || "upload.jpg",
+        has_gps: false,
+        data_type: "oblique_photo",
+        longitude: 112.8502,
+        latitude: 27.8855,
+        relative_altitude: 45.0,
+        gimbal_pitch: -45.0,
+        capture_time: new Date().toISOString().replace("T", " ").slice(0, 19),
+        parse_source: "云端浏览器读取完成（已自动填充湘潭默认参考坐标，可按需修改）",
+      });
+    }
+    if (path === "/api/inspections" && method === "POST") {
+      const fd = options.body instanceof FormData ? options.body : null;
+      const file = fd ? fd.get("file") : null;
+      const code = String((fd ? fd.get("record_code") : body.record_code) || `CLOUD_${Date.now().toString().slice(-6)}`).trim();
+      let mediaRel = "photos/BRIDGE_0824_0003.jpg";
+      let fname = "upload.jpg";
+      if (file && typeof file === "object" && file.size) {
+        fname = file.name || "upload.jpg";
+        const dataUrl = await readFileAsDataUrl(file);
+        mediaRel = `uploaded/${code}_${fname}`;
+        uploadedMediaMap.set(mediaRel, dataUrl);
+      }
+      const midVal = (fd ? fd.get("mission_id") : body.mission_id) || data.missions[0]?.id || 1;
+      const misObj = data.missions.find((m) => String(m.id) === String(midVal));
+      const devId = Number((fd ? fd.get("device_id") : body.device_id) || data.devices[0]?.id || 1);
+      const devObj = data.devices.find((d) => Number(d.id) === devId);
+      const newRec = {
+        record_code: code,
+        file_name: fname,
+        media_path: mediaRel,
+        data_type: String((fd ? fd.get("data_type") : body.data_type) || "oblique_photo"),
+        capture_time: String((fd ? fd.get("capture_time") : body.capture_time) || new Date().toISOString().replace("T", " ").slice(0, 19)).replace("T", " "),
+        longitude: Number((fd ? fd.get("longitude") : body.longitude) || 112.8502),
+        latitude: Number((fd ? fd.get("latitude") : body.latitude) || 27.8855),
+        relative_altitude: Number((fd ? fd.get("relative_altitude") : body.relative_altitude) || 45.0),
+        absolute_altitude: Number((fd ? fd.get("absolute_altitude") : body.absolute_altitude) || 85.0),
+        gimbal_pitch: Number((fd ? fd.get("gimbal_pitch") : body.gimbal_pitch) || -45.0),
+        gimbal_yaw: 0,
+        rtk_flag: 50,
+        device_id: devId,
+        device_name: devObj?.model_name || "上传影像设备",
+        mission_id: Number(midVal),
+        mission_name: misObj?.mission_name || "云端实时上传",
+        inspector: String((fd ? fd.get("inspector") : body.inspector) || "云端体验用户"),
+        source_type: "manual",
+      };
+      data.records.unshift(newRec);
+      return jsonResp(newRec, "已上传至当前浏览器会话，可点击「开始分析」实时执行 ONNX 推理");
+    }
+
     // 演示写操作提示（云端只读安全沙盒）
     if (method === "PUT" && path.startsWith("/api/inspections/")) {
       const code = decodeURIComponent(path.slice("/api/inspections/".length));
@@ -487,6 +577,29 @@
       return jsonResp(null, "纯静态云端演示站暂不生成二进制 Word，请部署完整本地/后端版使用 Word 导出", 400, 400);
     }
     return jsonResp(null, "当前为免安装纯云端体验模式，本地文件上传与视频后台转码请在本地部署版中使用", 400, 400);
+  }
+
+  // 拦截页面中对 uploaded/ 与 uploaded_det/ 虚拟图片路径的 <img> 加载，自动映射到内存 DataURL
+  const origImgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+  if (origImgSrcDesc && origImgSrcDesc.set) {
+    Object.defineProperty(HTMLImageElement.prototype, "src", {
+      configurable: true,
+      get() {
+        return origImgSrcDesc.get.call(this);
+      },
+      set(val) {
+        const s = String(val || "");
+        const m = s.match(/(?:\.?\/)?media\/(uploaded(?:_det)?\/[^?#]+)/);
+        if (m) {
+          const rel = decodeURIComponent(m[1]);
+          const mapped = uploadedMediaMap.get(rel);
+          if (mapped) {
+            return origImgSrcDesc.set.call(this, mapped);
+          }
+        }
+        return origImgSrcDesc.set.call(this, val);
+      },
+    });
   }
 
   window.fetch = function patchedFetch(input, init) {
@@ -505,7 +618,10 @@
     const setMobilePane = (pane) => {
       document.body.dataset.mobilePane = pane;
       nav.querySelectorAll(".mnav-btn").forEach((b) => b.classList.toggle("active", b.dataset.mpane === pane));
-      if (pane === "stats") {
+      if (pane === "live") {
+        openLiveInferModal();
+        return;
+      } else if (pane === "stats") {
         document.getElementById("btnOpenStats")?.click();
       } else if (pane === "chat") {
         document.getElementById("aiChatDrawer")?.classList.remove("hidden");
@@ -524,6 +640,150 @@
       if (window.innerWidth <= 900 && ev.target.closest(".record-item, .record-card")) {
         setMobilePane("detail");
       }
+    });
+
+    // ---------------- 「📷 上传新图实时推理」快捷弹窗绑定 ----------------
+    const liModal = document.getElementById("liveInferModal");
+    const liFile = document.getElementById("liFileInput");
+    const liModel = document.getElementById("liModelSelect");
+    const liConf = document.getElementById("liConfSlider");
+    const liConfVal = document.getElementById("liConfVal");
+    const liStatus = document.getElementById("liStatusBar");
+    const liResArea = document.getElementById("liResultArea");
+    const liChips = document.getElementById("liChips");
+    const liImg = document.getElementById("liPreviewImg");
+    let liState = { rawDataUrl: "", detDataUrl: "", showDet: true, fileName: "", lastRes: null };
+
+    function openLiveInferModal() {
+      liModal?.classList.remove("hidden");
+    }
+
+    document.getElementById("btnOpenLiveInfer")?.addEventListener("click", openLiveInferModal);
+    document.getElementById("btnCloseLiveInfer")?.addEventListener("click", () => liModal?.classList.add("hidden"));
+    liConf?.addEventListener("input", () => {
+      if (liConfVal) liConfVal.textContent = Number(liConf.value).toFixed(2);
+    });
+
+    document.getElementById("btnRunLiveInfer")?.addEventListener("click", async () => {
+      const file = liFile?.files?.[0];
+      if (!file) {
+        if (liStatus) liStatus.textContent = "请先点击「选择文件」从手机相册或电脑选取一张图片。";
+        return;
+      }
+      const btn = document.getElementById("btnRunLiveInfer");
+      if (btn) btn.disabled = true;
+      try {
+        const rawUrl = await readFileAsDataUrl(file);
+        liState.rawDataUrl = rawUrl;
+        liState.fileName = file.name || "upload.jpg";
+        const modelId = liModel?.value || "concrete_defect";
+        const conf = Number(liConf?.value || 0.25);
+
+        const res = await window.BrowserOnnxYolo.infer(rawUrl, modelId, {
+          conf,
+          onStatus: (msg) => {
+            if (liStatus) liStatus.textContent = msg;
+          },
+        });
+        liState.detDataUrl = res.annotated_data_url;
+        liState.showDet = true;
+        liState.lastRes = res;
+
+        const breakdown = Object.entries(res.counts_cn || {})
+          .map(([k, v]) => `<span class="detect-chip">${k}: ${v}</span>`)
+          .join("");
+        if (liChips) {
+          liChips.innerHTML =
+            `<span class="detect-chip" style="background:#0f766e;color:#fff;">检出总计: ${res.total}</span>` +
+            `<span class="detect-chip">耗时: ${(res.elapsed_ms / 1000).toFixed(2)}s</span>` +
+            (breakdown || `<span class="detect-chip">未检出超过阈值目标</span>`);
+        }
+        if (liImg) liImg.src = res.annotated_data_url;
+        liResArea?.classList.remove("hidden");
+        if (liStatus) {
+          liStatus.textContent = `推理完成（${res.model_short} · ${res.image_width}×${res.image_height} · 耗时 ${(res.elapsed_ms / 1000).toFixed(2)}s · 检出 ${res.total} 个目标）`;
+        }
+      } catch (err) {
+        if (liStatus) liStatus.textContent = `推理失败：${err?.message || err}`;
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    document.getElementById("btnLiToggleView")?.addEventListener("click", () => {
+      if (!liState.rawDataUrl || !liState.detDataUrl || !liImg) return;
+      liState.showDet = !liState.showDet;
+      liImg.src = liState.showDet ? liState.detDataUrl : liState.rawDataUrl;
+    });
+
+    document.getElementById("btnLiDownload")?.addEventListener("click", () => {
+      if (!liState.detDataUrl) return;
+      const a = document.createElement("a");
+      a.href = liState.detDataUrl;
+      a.download = `det_${liState.fileName || "result.jpg"}`;
+      a.click();
+    });
+
+    document.getElementById("btnLiAddToMap")?.addEventListener("click", async () => {
+      if (!liState.rawDataUrl || !liState.lastRes) return;
+      const data = await ensureDb();
+      const res = liState.lastRes;
+      const code = `LIVE_${Date.now().toString().slice(-6)}`;
+      const rawRel = `uploaded/${code}_${liState.fileName}`;
+      const detRel = `uploaded_det/${res.model_id}_${code}.jpg`;
+      uploadedMediaMap.set(rawRel, liState.rawDataUrl);
+      uploadedMediaMap.set(detRel, liState.detDataUrl);
+      aiCache[`${code}|${res.model_id}`] = {
+        record_code: code,
+        model_id: res.model_id,
+        detected_image_path: detRel,
+        total: res.total,
+        max_conf: res.max_conf,
+        counts_cn: res.counts_cn,
+      };
+      const newRec = {
+        record_code: code,
+        file_name: liState.fileName,
+        media_path: rawRel,
+        data_type: "oblique_photo",
+        capture_time: new Date().toISOString().replace("T", " ").slice(0, 19),
+        longitude: 112.8502 + (Math.random() - 0.5) * 0.002,
+        latitude: 27.8855 + (Math.random() - 0.5) * 0.002,
+        relative_altitude: 42.0,
+        absolute_altitude: 82.0,
+        gimbal_pitch: -45.0,
+        gimbal_yaw: 0,
+        rtk_flag: 50,
+        device_id: data.devices[0]?.id || 1,
+        device_name: "移动端实时上传",
+        mission_id: data.missions[0]?.id || 1,
+        mission_name: data.missions[0]?.mission_name || "云端实时推理",
+        inspector: "云端体验用户",
+        source_type: "manual",
+      };
+      data.records.unshift(newRec);
+      data.reports.unshift({
+        id: data._nextReportId++,
+        record_code: code,
+        mission_id: newRec.mission_id,
+        mission_name: newRec.mission_name,
+        file_name: newRec.file_name,
+        media_path: rawRel,
+        analysis_type: "report",
+        analysis_type_cn: "巡检报告",
+        model_used: res.model_short,
+        model_id: res.model_id,
+        review_status: res.total > 0 ? "待复核" : "正常",
+        reviewer: "",
+        review_note: "",
+        detected_image_path: detRel,
+        detection_summary: { total: res.total, counts_cn: res.counts_cn },
+        report_markdown: `### ${code} 浏览器端实时 YOLO 推理报告\n\n- **模型**：${res.model_name}\n- **检出数**：${res.total}（耗时 ${(res.elapsed_ms / 1000).toFixed(2)}s）`,
+        created_at: newRec.capture_time,
+      });
+      liModal?.classList.add("hidden");
+      document.getElementById("btnSearch")?.click();
+      if (liStatus) liStatus.textContent = `已作为点位 ${code} 加入地图与点位列表！`;
     });
   });
 })();

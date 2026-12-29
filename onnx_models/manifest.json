@@ -1,0 +1,111 @@
+{
+  "visdrone": {
+    "url": "./onnx_models/visdrone.onnx",
+    "task": "detect",
+    "imgsz": 640,
+    "names": {
+      "0": "pedestrian",
+      "1": "people",
+      "2": "bicycle",
+      "3": "car",
+      "4": "van",
+      "5": "truck",
+      "6": "tricycle",
+      "7": "awning-tricycle",
+      "8": "bus",
+      "9": "motor"
+    },
+    "inputs": [
+      [
+        "images",
+        [
+          1,
+          3,
+          640,
+          640
+        ]
+      ]
+    ],
+    "outputs": [
+      [
+        "output0",
+        [
+          1,
+          14,
+          8400
+        ]
+      ]
+    ],
+    "size_mb": 11.68
+  },
+  "concrete_defect": {
+    "url": "./onnx_models/concrete_defect.onnx",
+    "task": "segment",
+    "imgsz": 640,
+    "names": {
+      "0": "rebar",
+      "1": "crack"
+    },
+    "inputs": [
+      [
+        "images",
+        [
+          1,
+          3,
+          640,
+          640
+        ]
+      ]
+    ],
+    "outputs": [
+      [
+        "output0",
+        [
+          1,
+          38,
+          8400
+        ]
+      ],
+      [
+        "output1",
+        [
+          1,
+          32,
+          160,
+          160
+        ]
+      ]
+    ],
+    "size_mb": 12.64
+  },
+  "surface_crack": {
+    "url": "./onnx_models/surface_crack.onnx",
+    "task": "detect",
+    "imgsz": 640,
+    "names": {
+      "0": "crack"
+    },
+    "inputs": [
+      [
+        "images",
+        [
+          1,
+          3,
+          640,
+          640
+        ]
+      ]
+    ],
+    "outputs": [
+      [
+        "output0",
+        [
+          1,
+          5,
+          8400
+        ]
+      ]
+    ],
+    "size_mb": 11.67
+  }
+}

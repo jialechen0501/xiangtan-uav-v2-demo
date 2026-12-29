@@ -180,4 +180,9 @@
     background: #0284c7;
     color: #ffffff;
   }
+
+  .mnav-btn.mnav-live {
+    background: linear-gradient(135deg, #0d9488, #0284c7);
+    color: #ffffff;
+  }
 }
