@@ -27,6 +27,212 @@
     });
   }
 
+  // 纯前端解析大疆无人机航拍照片 XMP 航测元数据（GPS 经纬度 / 航高 / 云台俯仰 / RTK / 相机型号）
+  async function parseDjiXmpFromFile(file) {
+    const out = {
+      file_name: file?.name || "upload.jpg",
+      has_gps: false,
+      longitude: 112.8502,
+      latitude: 27.8855,
+      relative_altitude: 45.0,
+      absolute_altitude: 85.0,
+      gimbal_pitch: -45.0,
+      gimbal_yaw: 0.0,
+      rtk_flag: 50,
+      camera_model: "",
+      capture_time: new Date().toISOString().replace("T", " ").slice(0, 19),
+      data_type: "oblique_photo",
+      parse_source: "云端浏览器读取（未检测到 DJI XMP GPS，已填湘潭大学默认参考坐标）",
+    };
+    if (!file || typeof file.slice !== "function") return out;
+    try {
+      const headBuf = await file.slice(0, 98304).arrayBuffer();
+      const txt = new TextDecoder("latin1").decode(headBuf);
+      const getAttr = (k) => {
+        const m = txt.match(new RegExp(`${k}="([^"]+)"`, "i")) || txt.match(new RegExp(`<${k}>([^<]+)<`, "i"));
+        return m ? m[1].trim() : null;
+      };
+      const lat = parseFloat(getAttr("drone-dji:GpsLatitude"));
+      const lon = parseFloat(getAttr("drone-dji:GpsLongitude"));
+      const relAlt = parseFloat(getAttr("drone-dji:RelativeAltitude"));
+      const absAlt = parseFloat(getAttr("drone-dji:AbsoluteAltitude"));
+      const pitch = parseFloat(getAttr("drone-dji:GimbalPitchDegree"));
+      const yaw = parseFloat(getAttr("drone-dji:GimbalYawDegree"));
+      const rtk = parseInt(getAttr("drone-dji:RtkFlag") || "", 10);
+      const model = getAttr("tiff:Model") || getAttr("drone-dji:DroneModel") || "";
+      const cdate = getAttr("xmp:CreateDate") || getAttr("exif:DateTimeOriginal");
+
+      if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) > 0.1 && Math.abs(lon) > 0.1) {
+        out.latitude = Number(lat.toFixed(7));
+        out.longitude = Number(lon.toFixed(7));
+        out.has_gps = true;
+      }
+      if (Number.isFinite(relAlt) && relAlt > 0) out.relative_altitude = Number(relAlt.toFixed(2));
+      if (Number.isFinite(absAlt)) out.absolute_altitude = Number(absAlt.toFixed(2));
+      if (Number.isFinite(pitch)) {
+        out.gimbal_pitch = Number(pitch.toFixed(1));
+        out.data_type = pitch <= -80 ? "ortho_photo" : "oblique_photo";
+      }
+      if (Number.isFinite(yaw)) out.gimbal_yaw = Number(yaw.toFixed(1));
+      if (Number.isFinite(rtk)) out.rtk_flag = rtk;
+      if (model) out.camera_model = model;
+      if (cdate) {
+        out.capture_time = cdate.replace("T", " ").replace(/^(\d{4}):(\d{2}):(\d{2})/, "$1-$2-$3").slice(0, 19);
+      }
+      if (out.has_gps) {
+        out.parse_source = `已自动解析大疆 XMP 航测元数据（${out.camera_model || "DJI"} · GPS ${out.longitude}, ${out.latitude} · 航高 ${out.relative_altitude}m）`;
+      }
+    } catch {}
+    return out;
+  }
+
+  function getDeepSeekConfig() {
+    try {
+      const raw = localStorage.getItem("uav_ds_cfg");
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    return { url: "https://api.deepseek.com/chat/completions", model: "deepseek-chat", key: "" };
+  }
+
+  // DeepSeek 二次复检引擎（配置 Key 时直连 DeepSeek API，未配置时自动启用内置置信度与漏检风险复检）
+  async function runDeepSeekReview({ recordCode, modelName, total, countsCn, maxConf, detections = [], altitude = 45, pitch = -45 }) {
+    const breakdown = Object.entries(countsCn || {}).map(([k, v]) => `${k}×${v}`).join("、") || "无检出目标";
+    const lowConfList = (detections || []).filter((d) => d.conf < 0.42);
+    const highConfList = (detections || []).filter((d) => d.conf >= 0.55);
+
+    const cfg = getDeepSeekConfig();
+    if (cfg.key && cfg.url) {
+      try {
+        const prompt =
+          `你是无人机工程巡检与桥梁/航测AI复检专家。请用简洁中文（200字以内，分3点）对本次 YOLO 检测结果给出漏检/误检复检意见与现场处置建议：\n` +
+          `- 点位编号：${recordCode}\n- 使用模型：${modelName}\n- 拍摄参数：相对航高 ${altitude}m，云台俯仰 ${pitch}°\n` +
+          `- 检出总数：${total}（${breakdown}），最高置信度 ${(maxConf * 100).toFixed(1)}%\n` +
+          `- 低置信度临界框（0.25~0.42）：${lowConfList.length} 个；高置信度框（≥0.55）：${highConfList.length} 个。`;
+        const resp = await ORIG_FETCH(cfg.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.key}` },
+          body: JSON.stringify({
+            model: cfg.model || "deepseek-chat",
+            messages: [
+              { role: "system", content: "你是专业无人机基础设施巡检与测绘复核工程师，语言务实客观。" },
+              { role: "user", content: prompt },
+            ],
+            max_tokens: 450,
+            temperature: 0.3,
+          }),
+        });
+        if (resp.ok) {
+          const j = await resp.json();
+          const text = (j?.choices?.[0]?.message?.content || "").trim();
+          if (text) return `【DeepSeek 实时复检意见（${cfg.model || "deepseek-chat"}）】\n${text}`;
+        }
+      } catch (err) {
+        // 浏览器跨域或 Key 无效时平滑回退到内置复检
+      }
+    }
+
+    const lines = ["【AI 二次复检评估（内置漏检/误检分析引擎，可在「传新图推理」弹窗配置 DeepSeek Key 启用实时大模型）】"];
+    if (total === 0) {
+      lines.push("1. 检出研判：当前模型置信度阈值下未检出显著病害/目标；若存在细微发丝裂缝或远距小目标，建议降低阈值至 0.15~0.20 或切换裂缝专项模型复扫。");
+      lines.push("2. 漏检排查：重点人工核查阴影区、结构接缝及画面边缘畸变处是否存在遮挡漏检。");
+      lines.push("3. 复核结论：建议结合原片放大快速抽检，无异常可直接归档为「正常」。");
+    } else {
+      lines.push(`1. 置信度核验：共检出 ${total} 处目标（${breakdown}），最高置信度 ${(maxConf * 100).toFixed(1)}%；其中高置信度目标 ${highConfList.length} 处，临界低置信度框 ${lowConfList.length} 处。`);
+      lines.push(`2. 误检/漏检提示：${lowConfList.length > 0 ? `存在 ${lowConfList.length} 个置信度低于 42% 的临界框，请通过「卷帘对比」核对是否为水渍、预埋槽口或阴影误报；` : "目标置信度分布较集中，误报风险较低；"}同时注意检查密集目标重叠区及高空小目标漏检。`);
+      lines.push(`3. 工程处置建议：${String(modelName).includes("病害") || String(modelName).includes("裂缝") ? "建议对高置信度疑似病害部位标记为「异常待处置」，复核后导出 Word 报告移交养护单位。" : "建议确认人车密度与通道通行状态，核验无误后归档。"}`);
+    }
+    return lines.join("\n");
+  }
+
+  function resolveMediaUrlForImg(relPath) {
+    if (!relPath) return "";
+    if (uploadedMediaMap.has(relPath)) return uploadedMediaMap.get(relPath);
+    if (String(relPath).startsWith("data:") || String(relPath).startsWith("http") || String(relPath).startsWith("./")) {
+      return relPath;
+    }
+    return `./media/${String(relPath).split("/").map(encodeURIComponent).join("/")}`;
+  }
+
+  async function buildSingleReportDocxBlob(rep, data) {
+    const rec = (data.records || []).find((r) => r.record_code === rep.record_code) || {};
+    const rawUrl = resolveMediaUrlForImg(rep.media_path || rec.media_path);
+    const detUrl = resolveMediaUrlForImg(rep.detected_image_path);
+    const images = [];
+    if (rawUrl) images.push({ url: rawUrl, caption: `图 1：原始实拍影像 (${rep.file_name || rep.record_code})` });
+    if (detUrl && detUrl !== rawUrl) {
+      images.push({ url: detUrl, caption: `图 2：AI 目标检测标注结果图 (${rep.model_used || ""})` });
+    }
+    const countsTxt = Object.entries(rep.detection_summary?.counts_cn || {})
+      .map(([k, v]) => `${k} × ${v}`)
+      .join("；") || "未检出显著目标";
+    const metaRows = [
+      ["点位编号 / 文件名", `${rep.record_code}  /  ${rep.file_name || rec.file_name || "-"}`],
+      ["所属项目 / 架次", rep.mission_name || rec.mission_name || "-"],
+      ["无人机设备", rec.device_name || rec.model_name || "-"],
+      ["拍摄时间", rec.capture_time || rep.created_at || "-"],
+      ["WGS84 坐标", rec.longitude != null ? `经度 ${rec.longitude}，纬度 ${rec.latitude}` : "-"],
+      ["相对航高 / 云台俯仰", `${rec.relative_altitude ?? "-"} m  /  ${rec.gimbal_pitch ?? "-"}°`],
+      ["检测算法模型", rep.model_used || rep.model_id || "-"],
+      ["检出结果汇总", `共 ${rep.detection_summary?.total ?? 0} 个目标（${countsTxt}）`],
+      ["人工复核状态", `${rep.review_status || "待复核"}  （复核人：${rep.reviewer || "未指定"}）`],
+    ];
+    return window.BrowserDocxBuilder.buildDocxBlob({
+      title: `无人机巡检目标检测与复核报告（${rep.record_code}）`,
+      subtitle: `所属项目：${rep.mission_name || "湘潭市无人机巡检"}  |  报告编号：#${rep.id}`,
+      metaRows,
+      images,
+      reportMarkdown: rep.report_markdown || "",
+      reviewBlock: `复核状态：${rep.review_status || "待复核"}\n复核人：${rep.reviewer || "云端体验管理员"}\n处置与复核意见：${rep.review_note || "已完成影像与检测结果核验。"}`,
+    });
+  }
+
+  async function buildMissionReportDocxBlob(filters, data, customTitle, customMd) {
+    const rows = filterRecords(data.records, filters || {});
+    const st = computeStats(rows);
+    const codeSet = new Set(rows.map((r) => r.record_code));
+    const reps = (data.reports || []).filter((r) => codeSet.has(r.record_code));
+    const metaRows = [
+      ["统计覆盖点位", `共 ${st.total} 条（正射 ${st.ortho_count} 张 / 倾斜 ${st.oblique_count} 张 / 视频 ${st.video_count} 段）`],
+      ["航高分布范围", `${st.min_altitude} m ~ ${st.max_altitude} m（平均 ${st.avg_altitude} m）`],
+      ["估算累计航程", `${st.track_length_km} km`],
+      ["关联 AI 检测报告", `${reps.length} 份（其中异常待处置 ${reps.filter((r) => r.review_status === "异常待处置").length} 份）`],
+    ];
+    const images = [];
+    for (const rp of reps.slice(0, 4)) {
+      const u = resolveMediaUrlForImg(rp.detected_image_path || rp.media_path);
+      if (u) images.push({ url: u, caption: `重点抽检：${rp.record_code}（${rp.model_used} · 检出 ${rp.detection_summary?.total ?? 0} 个 · ${rp.review_status}）` });
+    }
+    const defaultMd =
+      `## 巡检总体概况\n- 本次汇总涵盖 ${st.total} 个有效航拍点位，累计估算航程 ${st.track_length_km} km。\n` +
+      `## AI 检测与异常复核清单\n` +
+      (reps.length
+        ? reps.slice(0, 15).map((r) => `- ${r.record_code}（${r.model_used}）：检出 ${r.detection_summary?.total ?? 0} 个目标，状态【${r.review_status}】`).join("\n")
+        : "- 当前范围内暂无已生成的 AI 检测报告。");
+    return window.BrowserDocxBuilder.buildDocxBlob({
+      title: customTitle || "湘潭市无人机巡检项目综合报告",
+      subtitle: `覆盖点位 ${st.total} 条  |  估算航程 ${st.track_length_km} km`,
+      metaRows,
+      images,
+      reportMarkdown: customMd || defaultMd,
+    });
+  }
+
+  function rebuildMissionTrack(data, missionId) {
+    const mis = (data.missions || []).find((m) => String(m.id) === String(missionId));
+    if (!mis) return;
+    const sub = (data.records || []).filter((r) => String(r.mission_id) === String(missionId));
+    mis.record_count = sub.length;
+    sub.sort((a, b) => String(a.capture_time || "").localeCompare(String(b.capture_time || "")));
+    const idx = (data.tracks || []).findIndex((t) => String(t.mission_id) === String(missionId));
+    const trk = {
+      mission_id: mis.id,
+      mission_name: mis.mission_name,
+      points: sub.map((r) => [r.longitude, r.latitude, r.relative_altitude || 60]),
+    };
+    if (idx >= 0) data.tracks[idx] = trk;
+    else if (sub.length) data.tracks.push(trk);
+  }
+
   let dbPromise = null;
   let db = null;
   let aiCache = {};
@@ -307,9 +513,74 @@
       return jsonResp(usr);
     }
 
-    // 基础目录
+    // 基础目录与完整项目 / 设备 CRUD（支持云端新建项目、修改与删除）
     if (path === "/api/devices" && method === "GET") return jsonResp(data.devices);
+    if (path === "/api/devices" && method === "POST") {
+      const nid = Math.max(10, ...(data.devices || []).map((d) => Number(d.id) || 0)) + 1;
+      const dev = {
+        id: nid,
+        model_name: String(body.model_name || "自定义无人机").trim(),
+        manufacturer: String(body.manufacturer || "大疆创新").trim(),
+        sensor_info: String(body.sensor_info || "").trim(),
+        marker_color: String(body.marker_color || "#0ea5e9").trim(),
+        description: String(body.description || "").trim(),
+        record_count: 0,
+      };
+      data.devices.push(dev);
+      return jsonResp(dev, "设备添加成功");
+    }
+    if (path.startsWith("/api/devices/") && method === "PUT") {
+      const did = Number(path.slice("/api/devices/".length));
+      const dev = data.devices.find((d) => Number(d.id) === did);
+      if (!dev) return jsonResp(null, "未找到设备", 404, 404);
+      Object.assign(dev, body);
+      return jsonResp(dev, "设备更新成功");
+    }
+    if (path.startsWith("/api/devices/") && method === "DELETE") {
+      const did = Number(path.slice("/api/devices/".length));
+      data.devices = data.devices.filter((d) => Number(d.id) !== did);
+      return jsonResp({ deleted_id: did }, "设备已删除");
+    }
     if (path === "/api/missions" && method === "GET") return jsonResp(data.missions);
+    if (path === "/api/missions" && method === "POST") {
+      const nid = Math.max(10, ...(data.missions || []).map((m) => Number(m.id) || 0)) + 1;
+      const mname = String(body.mission_name || "").trim();
+      if (!mname) return jsonResp(null, "请填写巡检项目名称", 400, 400);
+      const mis = {
+        id: nid,
+        mission_code: String(body.mission_code || `PROJ_${nid}`).trim(),
+        mission_name: mname,
+        region_name: String(body.region_name || "湘潭市").trim(),
+        mission_date: String(body.mission_date || new Date().toISOString().slice(0, 10)).trim(),
+        device_id: body.device_id ? Number(body.device_id) : (data.devices[0]?.id || 1),
+        inspector: String(body.inspector || "云端体验管理员").trim(),
+        description: String(body.description || "").trim(),
+        record_count: 0,
+      };
+      data.missions.unshift(mis);
+      return jsonResp(mis, `项目「${mname}」创建成功，现在可以点「+ 录入」上传航拍照片到本项目`);
+    }
+    if (path.startsWith("/api/missions/") && method === "PUT") {
+      const mid = Number(path.slice("/api/missions/".length));
+      const mis = data.missions.find((m) => Number(m.id) === mid);
+      if (!mis) return jsonResp(null, "未找到项目", 404, 404);
+      Object.assign(mis, body);
+      return jsonResp(mis, "项目更新成功");
+    }
+    if (path.startsWith("/api/missions/") && method === "DELETE") {
+      const mid = Number(path.slice("/api/missions/".length));
+      const cascade = u.searchParams.get("cascade") === "1";
+      data.missions = data.missions.filter((m) => Number(m.id) !== mid);
+      data.tracks = data.tracks.filter((t) => Number(t.mission_id) !== mid);
+      if (cascade) {
+        data.records = data.records.filter((r) => Number(r.mission_id) !== mid);
+      } else {
+        data.records.forEach((r) => {
+          if (Number(r.mission_id) === mid) { r.mission_id = null; r.mission_name = ""; }
+        });
+      }
+      return jsonResp({ deleted_id: mid }, "项目删除成功");
+    }
     if (path === "/api/missions/tracks" && method === "GET") {
       const mid = u.searchParams.get("mission_id");
       const trks = mid && mid !== "all" ? data.tracks.filter((t) => String(t.mission_id) === String(mid)) : data.tracks;
@@ -401,6 +672,7 @@
       let countsCn = cached?.counts_cn || {};
       let maxConf = Number(cached?.max_conf ?? 0);
       let inferNote = "";
+      let liveDetections = [];
 
       // 若为用户新上传图片（不在预计算缓存中），自动调用浏览器端 ONNX Runtime Web 执行真实 YOLO 推理！
       if (!cached && window.BrowserOnnxYolo) {
@@ -412,6 +684,7 @@
         totalDet = onnxRes.total;
         countsCn = onnxRes.counts_cn;
         maxConf = onnxRes.max_conf;
+        liveDetections = onnxRes.detections || [];
         inferNote = `（浏览器端 ONNX 真实实时推理，耗时 ${(onnxRes.elapsed_ms / 1000).toFixed(2)}s）`;
         aiCache[`${code}|${modelId}`] = {
           record_code: code,
@@ -420,8 +693,29 @@
           total: totalDet,
           max_conf: maxConf,
           counts_cn: countsCn,
+          detections: liveDetections,
         };
+      } else if (cached?.detections) {
+        liveDetections = cached.detections;
       }
+
+      const analysisType = String(body.analysis_type || "report");
+      const typeCnMap = { report: "巡检报告", missed_check: "漏检误检复核 (DeepSeek)", crowd: "人流评估", parking: "违停核查" };
+      let deepseekSection = "";
+      if (analysisType === "missed_check" || analysisType === "report") {
+        const reviewText = await runDeepSeekReview({
+          recordCode: code,
+          modelName: modelMeta?.name || modelId,
+          total: totalDet,
+          countsCn,
+          maxConf,
+          detections: liveDetections,
+          altitude: rec.relative_altitude,
+          pitch: rec.gimbal_pitch,
+        });
+        deepseekSection = `\n\n### DeepSeek / 智能复检意见\n\n${reviewText}`;
+      }
+
       const detSummary = { total: totalDet, counts_cn: countsCn };
       const breakdown =
         totalDet > 0
@@ -438,8 +732,8 @@
         mission_name: rec.mission_name,
         file_name: rec.file_name,
         media_path: rec.media_path,
-        analysis_type: body.analysis_type || "report",
-        analysis_type_cn: "巡检报告",
+        analysis_type: analysisType,
+        analysis_type_cn: typeCnMap[analysisType] || "巡检报告",
         model_used: modelMeta?.short_name || modelId,
         model_id: modelId,
         review_status: reviewStatus,
@@ -453,15 +747,16 @@
           `- **检出目标总数**：**${totalDet}** 个（${breakdown}）\n` +
           (maxConf > 0 ? `- **最高置信度**：**${(maxConf * 100).toFixed(1)}%**\n` : "") +
           `- **点位坐标**：WGS84 (${rec.longitude}, ${rec.latitude})，相对航高 ${rec.relative_altitude} m\n` +
-          `- **复核说明**：${
+          `- **操作提示**：${
             totalDet > 0
-              ? "已生成本张航片专属检测标注图，可切换「原图 / 检测结果图」或打开「卷帘对比」逐框复核。"
-              : "本张航片在当前模型下未检出显著目标，检测视图展示原片以供核验。"
-          }`,
+              ? "已生成本张航片专属检测标注图，可切换「原图 / 检测结果图」、打开「卷帘对比」或点击「Word」导出含双图与复检意见的 .docx 报告。"
+              : "本张航片在当前模型下未检出显著目标，可点击「Word」导出核验归档报告。"
+          }` +
+          deepseekSection,
         created_at: new Date().toISOString().replace("T", " ").slice(0, 19),
       };
       data.reports.unshift(rep);
-      return jsonResp(rep, "分析完成");
+      return jsonResp(rep, "分析与复检完成");
     }
 
     // 巡检报告中心 & 复核编辑
@@ -493,6 +788,18 @@
       rep.reviewer = body.reviewer || "云端体验管理员";
       return jsonResp(rep, "云端复核修改已生效（当前浏览器会话有效）");
     }
+    if (path.startsWith("/api/ai/reports/") && method === "DELETE") {
+      const rid = Number(path.slice("/api/ai/reports/".length));
+      data.reports = (data.reports || []).filter((r) => Number(r.id) !== rid);
+      return jsonResp({ deleted_id: rid }, "报告已删除");
+    }
+    if (path === "/api/reports/mission/docx" && method === "POST") {
+      const blob = await buildMissionReportDocxBlob(body.filters || {}, data, body.title, body.report_markdown);
+      return new Response(blob, {
+        status: 200,
+        headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
+      });
+    }
     if (path === "/api/reports/mission/preview" && method === "POST") {
       const rows = filterRecords(data.records, body.filters || body);
       const st = computeStats(rows);
@@ -510,25 +817,25 @@
       return jsonResp(answerChat(body.question, body.filters || {}, data));
     }
 
-    // 支持「+ 录入」弹窗在云端浏览器内解析并添加新照片，随后可直接触发实时 ONNX 推理
+    // 支持「+ 录入」弹窗在云端浏览器内自动解析大疆 XMP 航测元数据并添加新照片，随后可直接触发实时 ONNX 推理
     if (path === "/api/media/inspect" && method === "POST") {
       const fd = options.body instanceof FormData ? options.body : null;
       const f = fd ? fd.get("file") : null;
-      return jsonResp({
-        file_name: f?.name || "upload.jpg",
-        has_gps: false,
-        data_type: "oblique_photo",
-        longitude: 112.8502,
-        latitude: 27.8855,
-        relative_altitude: 45.0,
-        gimbal_pitch: -45.0,
-        capture_time: new Date().toISOString().replace("T", " ").slice(0, 19),
-        parse_source: "云端浏览器读取完成（已自动填充湘潭默认参考坐标，可按需修改）",
-      });
+      const meta = await parseDjiXmpFromFile(f);
+      if (meta.camera_model) {
+        const cm = meta.camera_model.toLowerCase();
+        const dev = (data.devices || []).find((d) => String(d.model_name || "").toLowerCase().includes(cm) || (cm.includes("fc6310") && String(d.model_name).includes("4 RTK")) || (cm.includes("m3e") && String(d.model_name).includes("M3E")));
+        if (dev) {
+          meta.suggested_device_id = dev.id;
+          meta.suggested_device_name = dev.model_name;
+        }
+      }
+      return jsonResp(meta);
     }
     if (path === "/api/inspections" && method === "POST") {
       const fd = options.body instanceof FormData ? options.body : null;
       const file = fd ? fd.get("file") : null;
+      const xmpMeta = file && typeof file === "object" && file.size ? await parseDjiXmpFromFile(file) : {};
       const code = String((fd ? fd.get("record_code") : body.record_code) || `CLOUD_${Date.now().toString().slice(-6)}`).trim();
       let mediaRel = "photos/BRIDGE_0824_0003.jpg";
       let fname = "upload.jpg";
@@ -538,32 +845,68 @@
         mediaRel = `uploaded/${code}_${fname}`;
         uploadedMediaMap.set(mediaRel, dataUrl);
       }
-      const midVal = (fd ? fd.get("mission_id") : body.mission_id) || data.missions[0]?.id || 1;
-      const misObj = data.missions.find((m) => String(m.id) === String(midVal));
-      const devId = Number((fd ? fd.get("device_id") : body.device_id) || data.devices[0]?.id || 1);
+      const rawMid = fd ? fd.get("mission_id") : body.mission_id;
+      const midVal = rawMid !== null && rawMid !== undefined && rawMid !== "" ? Number(rawMid) : (data.missions[0]?.id || 1);
+      const misObj = data.missions.find((m) => Number(m.id) === midVal);
+      const devId = Number((fd ? fd.get("device_id") : body.device_id) || xmpMeta.suggested_device_id || data.devices[0]?.id || 1);
       const devObj = data.devices.find((d) => Number(d.id) === devId);
+      const getVal = (k, def) => {
+        const v = fd ? fd.get(k) : body[k];
+        return v !== null && v !== undefined && String(v).trim() !== "" ? v : def;
+      };
       const newRec = {
         record_code: code,
         file_name: fname,
         media_path: mediaRel,
-        data_type: String((fd ? fd.get("data_type") : body.data_type) || "oblique_photo"),
-        capture_time: String((fd ? fd.get("capture_time") : body.capture_time) || new Date().toISOString().replace("T", " ").slice(0, 19)).replace("T", " "),
-        longitude: Number((fd ? fd.get("longitude") : body.longitude) || 112.8502),
-        latitude: Number((fd ? fd.get("latitude") : body.latitude) || 27.8855),
-        relative_altitude: Number((fd ? fd.get("relative_altitude") : body.relative_altitude) || 45.0),
-        absolute_altitude: Number((fd ? fd.get("absolute_altitude") : body.absolute_altitude) || 85.0),
-        gimbal_pitch: Number((fd ? fd.get("gimbal_pitch") : body.gimbal_pitch) || -45.0),
-        gimbal_yaw: 0,
-        rtk_flag: 50,
+        data_type: String(getVal("data_type", xmpMeta.data_type || "oblique_photo")),
+        capture_time: String(getVal("capture_time", xmpMeta.capture_time || new Date().toISOString().replace("T", " ").slice(0, 19))).replace("T", " "),
+        longitude: Number(getVal("longitude", xmpMeta.longitude ?? 112.8502)),
+        latitude: Number(getVal("latitude", xmpMeta.latitude ?? 27.8855)),
+        relative_altitude: Number(getVal("relative_altitude", xmpMeta.relative_altitude ?? 45.0)),
+        absolute_altitude: Number(getVal("absolute_altitude", xmpMeta.absolute_altitude ?? 85.0)),
+        gimbal_pitch: Number(getVal("gimbal_pitch", xmpMeta.gimbal_pitch ?? -45.0)),
+        gimbal_yaw: Number(getVal("gimbal_yaw", xmpMeta.gimbal_yaw ?? 0)),
+        rtk_flag: Number(getVal("rtk_flag", xmpMeta.rtk_flag ?? 50)),
         device_id: devId,
         device_name: devObj?.model_name || "上传影像设备",
-        mission_id: Number(midVal),
-        mission_name: misObj?.mission_name || "云端实时上传",
-        inspector: String((fd ? fd.get("inspector") : body.inspector) || "云端体验用户"),
+        mission_id: midVal,
+        mission_name: misObj?.mission_name || "云端新建项目",
+        inspector: String(getVal("inspector", "云端体验用户")),
         source_type: "manual",
       };
       data.records.unshift(newRec);
-      return jsonResp(newRec, "已上传至当前浏览器会话，可点击「开始分析」实时执行 ONNX 推理");
+      rebuildMissionTrack(data, midVal);
+      return jsonResp(newRec, "录入成功！可点击「开始分析」实时执行 ONNX 推理与 DeepSeek 复检，并导出 Word 报告");
+    }
+
+    if (method === "DELETE" && path.startsWith("/api/inspections/")) {
+      const code = decodeURIComponent(path.slice("/api/inspections/".length));
+      const old = data.records.find((r) => r.record_code === code);
+      data.records = data.records.filter((r) => r.record_code !== code);
+      if (old?.mission_id != null) rebuildMissionTrack(data, old.mission_id);
+      return jsonResp({ deleted_code: code }, "点位已删除");
+    }
+    if (method === "POST" && path === "/api/inspections/batch-update") {
+      const codes = new Set(body.record_codes || []);
+      const upd = body.updates || {};
+      let cnt = 0;
+      data.records.forEach((r) => {
+        if (codes.has(r.record_code)) {
+          Object.assign(r, upd);
+          if (upd.mission_id) {
+            const m = data.missions.find((x) => String(x.id) === String(upd.mission_id));
+            if (m) r.mission_name = m.mission_name;
+          }
+          cnt++;
+        }
+      });
+      return jsonResp({ updated_count: cnt }, `批量修改完成（${cnt} 条）`);
+    }
+    if (method === "POST" && path === "/api/inspections/batch-delete") {
+      const codes = new Set(body.record_codes || []);
+      const before = data.records.length;
+      data.records = data.records.filter((r) => !codes.has(r.record_code));
+      return jsonResp({ deleted_count: before - data.records.length }, `批量删除完成`);
     }
 
     // 演示写操作提示（云端只读安全沙盒）
@@ -573,10 +916,7 @@
       if (rec) Object.assign(rec, body);
       return jsonResp(rec || {}, "修改已在当前演示会话生效");
     }
-    if (method === "POST" && path.includes("/docx")) {
-      return jsonResp(null, "纯静态云端演示站暂不生成二进制 Word，请部署完整本地/后端版使用 Word 导出", 400, 400);
-    }
-    return jsonResp(null, "当前为免安装纯云端体验模式，本地文件上传与视频后台转码请在本地部署版中使用", 400, 400);
+    return jsonResp(null, "当前为云端浏览器模式，后台大视频转码请在本地部署版中使用", 400, 400);
   }
 
   // 拦截页面中对 uploaded/ 与 uploaded_det/ 虚拟图片路径的 <img> 加载，自动映射到内存 DataURL
@@ -652,7 +992,44 @@
     const liResArea = document.getElementById("liResultArea");
     const liChips = document.getElementById("liChips");
     const liImg = document.getElementById("liPreviewImg");
-    let liState = { rawDataUrl: "", detDataUrl: "", showDet: true, fileName: "", lastRes: null };
+    const liReviewBox = document.getElementById("liReviewBox");
+    let liState = { rawDataUrl: "", detDataUrl: "", showDet: true, fileName: "", lastRes: null, lastReview: "" };
+
+    // 拦截全局单点 Word 报告下载链接 (<a href="/api/ai/reports/{id}/docx">)，在浏览器端生成真实 .docx 下载！
+    document.addEventListener("click", async (ev) => {
+      const a = ev.target.closest?.('a[href*="/api/ai/reports/"][href*="/docx"]');
+      if (!a) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const m = String(a.getAttribute("href") || "").match(/\/api\/ai\/reports\/(\d+)\/docx/);
+      if (!m) return;
+      const rid = Number(m[1]);
+      try {
+        const data = await ensureDb();
+        const rep = (data.reports || []).find((r) => Number(r.id) === rid);
+        if (!rep) return;
+        const blob = await buildSingleReportDocxBlob(rep, data);
+        window.BrowserDocxBuilder.triggerDownload(blob, `巡检报告_${rep.record_code || rid}_${rid}.docx`);
+      } catch (err) {
+        alert("导出 Word 报告失败：" + (err?.message || err));
+      }
+    }, true);
+
+    // DeepSeek API 配置读取与保存（可选）
+    const dsCfgInit = getDeepSeekConfig();
+    if (document.getElementById("dsApiUrl")) document.getElementById("dsApiUrl").value = dsCfgInit.url || "https://api.deepseek.com/chat/completions";
+    if (document.getElementById("dsModel")) document.getElementById("dsModel").value = dsCfgInit.model || "deepseek-chat";
+    if (document.getElementById("dsApiKey")) document.getElementById("dsApiKey").value = dsCfgInit.key || "";
+    document.getElementById("btnSaveDsCfg")?.addEventListener("click", () => {
+      const cfg = {
+        url: document.getElementById("dsApiUrl")?.value.trim() || "https://api.deepseek.com/chat/completions",
+        model: document.getElementById("dsModel")?.value.trim() || "deepseek-chat",
+        key: document.getElementById("dsApiKey")?.value.trim() || "",
+      };
+      localStorage.setItem("uav_ds_cfg", JSON.stringify(cfg));
+      const st = document.getElementById("dsCfgStatus");
+      if (st) st.textContent = cfg.key ? "已保存，将在复检时直连 DeepSeek API" : "已清空 Key，将使用内置智能复检";
+    });
 
     function openLiveInferModal() {
       liModal?.classList.remove("hidden");
@@ -699,9 +1076,22 @@
             (breakdown || `<span class="detect-chip">未检出超过阈值目标</span>`);
         }
         if (liImg) liImg.src = res.annotated_data_url;
+        if (liStatus) {
+          liStatus.textContent = `YOLO 推理完成，正在执行 DeepSeek / 智能复检评估...`;
+        }
+        const reviewText = await runDeepSeekReview({
+          recordCode: liState.fileName,
+          modelName: res.model_name,
+          total: res.total,
+          countsCn: res.counts_cn,
+          maxConf: res.max_conf,
+          detections: res.detections,
+        });
+        liState.lastReview = reviewText;
+        if (liReviewBox) liReviewBox.textContent = reviewText;
         liResArea?.classList.remove("hidden");
         if (liStatus) {
-          liStatus.textContent = `推理完成（${res.model_short} · ${res.image_width}×${res.image_height} · 耗时 ${(res.elapsed_ms / 1000).toFixed(2)}s · 检出 ${res.total} 个目标）`;
+          liStatus.textContent = `推理与复检完成（${res.model_short} · ${res.image_width}×${res.image_height} · 耗时 ${(res.elapsed_ms / 1000).toFixed(2)}s · 检出 ${res.total} 个目标）`;
         }
       } catch (err) {
         if (liStatus) liStatus.textContent = `推理失败：${err?.message || err}`;
@@ -722,6 +1112,29 @@
       a.href = liState.detDataUrl;
       a.download = `det_${liState.fileName || "result.jpg"}`;
       a.click();
+    });
+
+    document.getElementById("btnLiExportWord")?.addEventListener("click", async () => {
+      if (!liState.lastRes || !window.BrowserDocxBuilder) return;
+      const res = liState.lastRes;
+      const countsTxt = Object.entries(res.counts_cn || {}).map(([k, v]) => `${k} × ${v}`).join("；") || "未检出显著目标";
+      const blob = await window.BrowserDocxBuilder.buildDocxBlob({
+        title: `无人机影像实时检测与复检报告（${liState.fileName}）`,
+        subtitle: `检测模型：${res.model_name}  |  检出目标：${res.total} 个`,
+        metaRows: [
+          ["上传影像名称", liState.fileName],
+          ["影像分辨率", `${res.image_width} × ${res.image_height}`],
+          ["检测模型", res.model_name],
+          ["检出总数与明细", `共 ${res.total} 个（${countsTxt}）`],
+          ["最高置信度 / 耗时", `${(res.max_conf * 100).toFixed(1)}%  /  ${(res.elapsed_ms / 1000).toFixed(2)}s`],
+        ],
+        images: [
+          { url: liState.rawDataUrl, caption: `图 1：原始上传影像 (${liState.fileName})` },
+          { url: liState.detDataUrl, caption: `图 2：浏览器端 ONNX 真实 YOLO 检测结果图` },
+        ],
+        reportMarkdown: liState.lastReview || "",
+      });
+      window.BrowserDocxBuilder.triggerDownload(blob, `实时巡检复核报告_${liState.fileName.replace(/\.[^.]+$/, "")}.docx`);
     });
 
     document.getElementById("btnLiAddToMap")?.addEventListener("click", async () => {
