@@ -12,7 +12,7 @@ export function escapeHtml(raw) {
 }
 
 export function encodeMediaRelPath(relPath) {
-  return "/media/" + String(relPath || "").split("/").map(encodeURIComponent).join("/");
+  return "./media/" + String(relPath || "").split("/").map(encodeURIComponent).join("/");
 }
 
 export function reviewStatusClass(status) {
