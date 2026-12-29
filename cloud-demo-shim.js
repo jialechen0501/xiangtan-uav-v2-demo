@@ -17,21 +17,25 @@
 
   let dbPromise = null;
   let db = null;
+  let aiCache = {};
 
   async function ensureDb() {
     if (db) return db;
     if (!dbPromise) {
-      dbPromise = ORIG_FETCH("./cloud_data/db_snapshot.json")
-        .then((r) => {
+      dbPromise = Promise.all([
+        ORIG_FETCH("./cloud_data/db_snapshot.json").then((r) => {
           if (!r.ok) throw new Error("云端演示数据包加载失败");
           return r.json();
-        })
-        .then((data) => {
-          db = data;
-          // 确保每条记录可快速索引
-          db._nextReportId = Math.max(200, ...(db.reports || []).map((r) => Number(r.id) || 0)) + 1;
-          return db;
-        });
+        }),
+        ORIG_FETCH("./cloud_data/ai_cache.json")
+          .then((r) => (r.ok ? r.json() : {}))
+          .catch(() => ({})),
+      ]).then(([data, cache]) => {
+        db = data;
+        aiCache = cache || {};
+        db._nextReportId = Math.max(200, ...(db.reports || []).map((r) => Number(r.id) || 0)) + 1;
+        return db;
+      });
     }
     return dbPromise;
   }
@@ -372,18 +376,27 @@
       });
     }
 
-    // AI 检测分析（云端演示预置真实 YOLO 结果与标注图）
+    // AI 检测分析（逐张真实 YOLO 预推理结果，确保每张图原图与检测结果图严格一一对应）
     if (path === "/api/ai/analyze" && method === "POST") {
       const code = String(body.record_code || "");
       const modelId = String(body.model_id || "visdrone");
       const rec = data.records.find((r) => r.record_code === code);
       if (!rec) return jsonResp(null, "未找到巡检点位", 404, 404);
-      const isBridge = modelId !== "visdrone" || String(rec.record_code).includes("BRIDGE") || String(rec.mission_name || "").includes("桥");
       const modelMeta = data.vision_models.find((m) => m.id === modelId) || data.vision_models[0];
-      const detPath = isBridge ? "det/bridge_defect_demo.jpg" : "det/xtu_visdrone_demo.jpg";
-      const detSummary = isBridge
-        ? { total: 3, counts_cn: { 混凝土裂缝: 2, "露筋/钢筋锈蚀": 1 } }
-        : { total: 28, counts_cn: { 轿车: 19, 行人: 6, "摩托/电动车": 3 } };
+      const cached = aiCache[`${code}|${modelId}`];
+      const detPath = cached?.detected_image_path || rec.media_path;
+      const totalDet = Number(cached?.total ?? 0);
+      const countsCn = cached?.counts_cn || {};
+      const maxConf = Number(cached?.max_conf ?? 0);
+      const detSummary = { total: totalDet, counts_cn: countsCn };
+      const breakdown =
+        totalDet > 0
+          ? Object.entries(countsCn)
+              .map(([k, v]) => `${k} ${v}`)
+              .join("、")
+          : "未检出超过置信度阈值的显著目标";
+      const isDefectModel = modelId === "concrete_defect" || modelId === "surface_crack";
+      const reviewStatus = isDefectModel && totalDet > 0 ? "异常待处置" : totalDet > 0 ? "待复核" : "正常";
       const rep = {
         id: data._nextReportId++,
         record_code: code,
@@ -395,17 +408,22 @@
         analysis_type_cn: "巡检报告",
         model_used: modelMeta?.short_name || modelId,
         model_id: modelId,
-        review_status: isBridge ? "异常待处置" : "待复核",
+        review_status: reviewStatus,
         reviewer: "",
         review_note: "",
         detected_image_path: detPath,
         detection_summary: detSummary,
         report_markdown:
-          `### ${rec.record_code} 目标检测分析报告（云端演示）\n\n` +
-          `- **检测算法**：${modelMeta?.name || modelId}\n` +
-          `- **检出总数**：**${detSummary.total}** 个目标（${Object.entries(detSummary.counts_cn).map(([k, v]) => `${k} ${v}`).join("、")}）\n` +
+          `### ${rec.record_code} 实拍影像目标检测分析报告\n\n` +
+          `- **检测模型**：${modelMeta?.name || modelId}\n` +
+          `- **检出目标总数**：**${totalDet}** 个（${breakdown}）\n` +
+          (maxConf > 0 ? `- **最高置信度**：**${(maxConf * 100).toFixed(1)}%**\n` : "") +
           `- **点位坐标**：WGS84 (${rec.longitude}, ${rec.latitude})，相对航高 ${rec.relative_altitude} m\n` +
-          `- **操作提示**：点击上方「检测结果图」或「卷帘对比」，即可直观查看原图与检测标注图对比。`,
+          `- **复核说明**：${
+            totalDet > 0
+              ? "已生成本张航片专属检测标注图，可切换「原图 / 检测结果图」或打开「卷帘对比」逐框复核。"
+              : "本张航片在当前模型下未检出显著目标，检测视图展示原片以供核验。"
+          }`,
         created_at: new Date().toISOString().replace("T", " ").slice(0, 19),
       };
       data.reports.unshift(rep);
