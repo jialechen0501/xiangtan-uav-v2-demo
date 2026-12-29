@@ -302,7 +302,12 @@
     if (path === "/api/vision/video/jobs" && method === "GET") return jsonResp([]);
 
     // 3D 模型与 3D Tiles
-    if (path === "/api/models3d" && method === "GET") return jsonResp(data.models3d);
+    if (path === "/api/models3d" && method === "GET") {
+      (data.models3d?.models || []).forEach((m) => {
+        if (!m.url && m.file_rel_path) m.url = `./${String(m.file_rel_path).replace(/^\/+/, "")}`;
+      });
+      return jsonResp(data.models3d);
+    }
     if (path.startsWith("/api/models3d/") && method === "PUT") {
       const mid = decodeURIComponent(path.slice("/api/models3d/".length));
       if (body.set_active) data.models3d.active_model_id = mid;

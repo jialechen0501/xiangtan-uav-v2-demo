@@ -1726,7 +1726,7 @@ async function selectRecord(recordCode, flyToMap = true) {
   lightBtn.classList.add("hidden");
 
   const encodedMedia = item.media_path.split("/").map(encodeURIComponent).join("/");
-  const fullUrl = `/media/${encodedMedia}`;
+  const fullUrl = `./media/${encodedMedia}`;
   const thumbUrl = `${fullUrl}?thumb=1`;
   state.currentRawMediaUrl = fullUrl;
   state.currentRawThumbUrl = thumbUrl;
