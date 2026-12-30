@@ -13,7 +13,7 @@ import {
   renderSimpleMarkdown,
   reviewStatusClass,
   showToast,
-} from "./modules/markdown.js";
+} from "./modules/markdown.js?v=20261230sb";
 import { initCompareModal } from "./modules/compare.js";
 import { createApiClient } from "./modules/api.js";
 import { createScene3dController } from "./modules/scene3d.js";
@@ -1725,9 +1725,8 @@ async function selectRecord(recordCode, flyToMap = true) {
   linkEl.classList.add("hidden");
   lightBtn.classList.add("hidden");
 
-  const encodedMedia = item.media_path.split("/").map(encodeURIComponent).join("/");
-  const fullUrl = `./media/${encodedMedia}`;
-  const thumbUrl = `${fullUrl}?thumb=1`;
+  const fullUrl = encodeMediaRelPath(item.media_path);
+  const thumbUrl = /^(https?:|data:|blob:)/i.test(fullUrl) ? fullUrl : `${fullUrl}?thumb=1`;
   state.currentRawMediaUrl = fullUrl;
   state.currentRawThumbUrl = thumbUrl;
   state.currentDetectedMediaUrl = null;

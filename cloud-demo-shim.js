@@ -15,8 +15,158 @@
     sessionStorage.setItem("uav_token", DEMO_TOKEN_ADMIN);
   }
 
-  // 内存中保存用户本次上传的本地图片 ObjectURL / DataURL，支持直接显示与实时 ONNX 推理
+  // 内存中缓存本地上传图片（加速即时预览），同时同步上传至 Supabase Storage 供所有电脑/手机共享
   const uploadedMediaMap = new Map(); // relPath -> dataUrl
+
+  // ============================================================================
+  // Supabase 云端多端实时同步引擎（Postgres + Storage uav-media）
+  // 任意电脑/手机新建项目、上传航拍图、运行 AI 推理与复核均持久化至云端，多端立即可见
+  // ============================================================================
+  const SUPABASE_URL = "https://wkatvcomsdirqkpjiuue.supabase.co";
+  const SUPABASE_KEY = "sb_publishable_fucJb_pMGwemUzaSJY9VLw_KZDpDlgo";
+  const SUPABASE_BUCKET = "uav-media";
+
+  async function sbRest(path, { method = "GET", body, prefer } = {}) {
+    const headers = { apikey: SUPABASE_KEY };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (prefer) headers["Prefer"] = prefer;
+    const resp = await ORIG_FETCH(`${SUPABASE_URL}/rest/v1/${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      cache: "no-store",
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`云端同步失败 (${resp.status}): ${text.slice(0, 180)}`);
+    }
+    return text ? JSON.parse(text) : null;
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const parts = String(dataUrl).split(",");
+    const mime = (parts[0].match(/data:([^;]+);/) || [])[1] || "image/jpeg";
+    const bin = atob(parts[1] || "");
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return new Blob([arr], { type: mime });
+  }
+
+  async function prepareImageBlobForCloud(fileOrDataUrl, maxEdge = 2400, quality = 0.86) {
+    // 若本身是 <= 2.2MB 的 JPEG File，直接原图上传（零损耗、秒传）
+    if (typeof fileOrDataUrl !== "string" && fileOrDataUrl instanceof Blob) {
+      if (fileOrDataUrl.size <= 2200000 && /jpeg|jpg/i.test(fileOrDataUrl.type || "")) {
+        return fileOrDataUrl;
+      }
+      const dataUrl = await readFileAsDataUrl(fileOrDataUrl);
+      return prepareImageBlobForCloud(dataUrl, maxEdge, quality);
+    }
+    const rawBlob = dataUrlToBlob(fileOrDataUrl);
+    if (rawBlob.size <= 2200000 && /jpeg|jpg/i.test(rawBlob.type || "")) {
+      return rawBlob;
+    }
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
+          if (Math.max(w, h) > maxEdge) {
+            const scale = maxEdge / Math.max(w, h);
+            w = Math.round(w * scale);
+            h = Math.round(h * scale);
+          }
+          const cv = document.createElement("canvas");
+          cv.width = w;
+          cv.height = h;
+          cv.getContext("2d").drawImage(img, 0, 0, w, h);
+          cv.toBlob((b) => resolve(b || rawBlob), "image/jpeg", quality);
+        } catch {
+          resolve(rawBlob);
+        }
+      };
+      img.onerror = () => resolve(rawBlob);
+      img.src = fileOrDataUrl;
+    });
+  }
+
+  async function uploadImageToSupabase(fileOrDataUrl, folder = "uploads", prefix = "uav") {
+    const blob = await prepareImageBlobForCloud(fileOrDataUrl);
+    const d = new Date();
+    const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+    const safePrefix = String(prefix || "uav").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40) || "uav";
+    const rand = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const objKey = `${folder}/${ymd}/${safePrefix}_${rand}.jpg`;
+    const resp = await ORIG_FETCH(`${SUPABASE_URL}/storage/v1/object/${SUPABASE_BUCKET}/${objKey}`, {
+      method: "POST",
+      headers: {
+        apikey: SUPABASE_KEY,
+        "Content-Type": blob.type || "image/jpeg",
+        "x-upsert": "true",
+      },
+      body: blob,
+    });
+    if (!resp.ok) {
+      const errTxt = await resp.text();
+      throw new Error(`云端图片上传失败 (${resp.status}): ${errTxt.slice(0, 160)}`);
+    }
+    return `${SUPABASE_URL}/storage/v1/object/public/${SUPABASE_BUCKET}/${objKey}`;
+  }
+
+  function hydrateCloudDb(target, devices, missions, records, reports) {
+    const devList = (devices || []).map((d) => ({ ...d, record_count: 0 }));
+    const devMap = new Map(devList.map((d) => [Number(d.id), d]));
+    const misList = (missions || []).map((m) => ({
+      ...m,
+      area_name: m.area_name || m.region_name || "",
+      region_name: m.region_name || m.area_name || "",
+      record_count: 0,
+    }));
+    const misMap = new Map(misList.map((m) => [Number(m.id), m]));
+
+    const recList = (records || []).map((r) => {
+      const mis = r.mission_id != null ? misMap.get(Number(r.mission_id)) : null;
+      const dev = r.device_id != null ? devMap.get(Number(r.device_id)) : null;
+      if (mis) mis.record_count += 1;
+      if (dev) dev.record_count += 1;
+      return {
+        ...r,
+        mission_code: mis?.mission_code || r.mission_code || "",
+        mission_name: mis?.mission_name || r.mission_name || "",
+        area_name: mis?.area_name || mis?.region_name || r.area_name || "",
+        region_name: mis?.region_name || mis?.area_name || r.region_name || "",
+        device_model: dev?.model_name || r.device_model || r.device_name || "无人机设备",
+        device_name: dev?.model_name || r.device_name || r.device_model || "无人机设备",
+        marker_color: dev?.marker_color || r.marker_color || "#2563eb",
+      };
+    });
+
+    const tracks = [];
+    for (const m of misList) {
+      const sub = recList
+        .filter((r) => Number(r.mission_id) === Number(m.id))
+        .sort((a, b) => String(a.capture_time || "").localeCompare(String(b.capture_time || "")));
+      if (sub.length) {
+        tracks.push({
+          mission_id: m.id,
+          mission_name: m.mission_name,
+          points: sub.map((r) => [r.longitude, r.latitude, r.relative_altitude || 60]),
+        });
+      }
+    }
+
+    target.devices = devList;
+    target.missions = misList;
+    target.records = recList;
+    target.tracks = tracks;
+    target.reports = (reports || []).map((rp) => ({
+      ...rp,
+      detection_summary: rp.detection_summary || {},
+    }));
+    target._nextReportId = Math.max(200, ...target.reports.map((r) => Number(r.id) || 0)) + 1;
+    target._cloudSynced = true;
+    target._lastSyncAt = Date.now();
+  }
 
   function readFileAsDataUrl(file) {
     return new Promise((resolve, reject) => {
@@ -351,11 +501,38 @@
   }
 
   let dbPromise = null;
+  let syncInFlight = null;
   let db = null;
   let aiCache = {};
 
-  async function ensureDb() {
-    if (db) return db;
+  async function syncFromSupabase(force = false) {
+    if (!db) return;
+    if (!force && db._cloudSynced && Date.now() - (db._lastSyncAt || 0) < 4000) return;
+    if (syncInFlight) return syncInFlight;
+    syncInFlight = Promise.all([
+      sbRest("uav_devices?select=*&order=id.asc"),
+      sbRest("uav_missions?select=*&order=id.desc"),
+      sbRest("uav_inspections?select=*&order=id.desc&limit=2000"),
+      sbRest("uav_reports?select=*&order=id.desc&limit=1000"),
+    ])
+      .then(([devices, missions, records, reports]) => {
+        hydrateCloudDb(db, devices, missions, records, reports);
+      })
+      .catch((err) => {
+        console.warn("[CloudSync] Supabase sync failed, using cached/static snapshot:", err?.message || err);
+        db._cloudSynced = false;
+      })
+      .finally(() => {
+        syncInFlight = null;
+      });
+    return syncInFlight;
+  }
+
+  async function ensureDb(forceRefresh = false) {
+    if (db) {
+      if (forceRefresh) await syncFromSupabase(true);
+      return db;
+    }
     if (!dbPromise) {
       dbPromise = Promise.all([
         ORIG_FETCH("./cloud_data/db_snapshot.json").then((r) => {
@@ -365,10 +542,11 @@
         ORIG_FETCH("./cloud_data/ai_cache.json")
           .then((r) => (r.ok ? r.json() : {}))
           .catch(() => ({})),
-      ]).then(([data, cache]) => {
+      ]).then(async ([data, cache]) => {
         db = data;
         aiCache = cache || {};
         db._nextReportId = Math.max(200, ...(db.reports || []).map((r) => Number(r.id) || 0)) + 1;
+        await syncFromSupabase(true);
         return db;
       });
     }
@@ -587,10 +765,14 @@
   }
 
   async function handleApi(urlStr, options = {}) {
-    const data = await ensureDb();
     const u = new URL(urlStr, window.location.origin);
     const path = u.pathname;
     const method = (options.method || "GET").toUpperCase();
+    const shouldFreshSync =
+      (method === "GET" && (path === "/api/health" || path === "/api/missions" || path === "/api/devices" || path === "/api/reports" || path === "/api/missions/tracks")) ||
+      (method === "POST" && path === "/api/inspections/search");
+    const data = await ensureDb(false);
+    if (shouldFreshSync) await syncFromSupabase(false);
     let body = {};
     if (options.body && typeof options.body === "string") {
       try { body = JSON.parse(options.body); } catch {}
@@ -600,9 +782,9 @@
     if (path === "/api/health") {
       return jsonResp({
         status: "ok",
-        database: "云端在线演示库 (湘潭实测)",
-        driver: "Cloud-Static",
-        server: "Cloud-Demo",
+        database: data._cloudSynced ? "Supabase 云端协同库 (多端实时同步)" : "云端离线快照模式",
+        driver: data._cloudSynced ? "Supabase-Postgres" : "Cloud-Static",
+        server: data._cloudSynced ? "Supabase-Cloud" : "Cloud-Demo",
         total_inspections: data.records.length,
         total_records: data.records.length,
         total_missions: data.missions.length,
@@ -630,73 +812,91 @@
       return jsonResp(usr);
     }
 
-    // 基础目录与完整项目 / 设备 CRUD（支持云端新建项目、修改与删除）
+    // 基础目录与完整项目 / 设备 CRUD（持久化写入 Supabase 云端 Postgres）
     if (path === "/api/devices" && method === "GET") return jsonResp(data.devices);
     if (path === "/api/devices" && method === "POST") {
-      const nid = Math.max(10, ...(data.devices || []).map((d) => Number(d.id) || 0)) + 1;
-      const dev = {
-        id: nid,
+      const payload = {
         model_name: String(body.model_name || "自定义无人机").trim(),
+        serial_number: String(body.serial_number || "").trim(),
+        camera_sn: String(body.camera_sn || "").trim(),
         manufacturer: String(body.manufacturer || "大疆创新").trim(),
         sensor_info: String(body.sensor_info || "").trim(),
         marker_color: String(body.marker_color || "#0ea5e9").trim(),
         description: String(body.description || "").trim(),
-        record_count: 0,
       };
+      const inserted = await sbRest("uav_devices", { method: "POST", body: payload, prefer: "return=representation" });
+      const dev = { ...(Array.isArray(inserted) ? inserted[0] : payload), record_count: 0 };
       data.devices.push(dev);
-      return jsonResp(dev, "设备添加成功");
+      return jsonResp(dev, "设备添加成功并已同步至云端");
     }
     if (path.startsWith("/api/devices/") && method === "PUT") {
       const did = Number(path.slice("/api/devices/".length));
       const dev = data.devices.find((d) => Number(d.id) === did);
       if (!dev) return jsonResp(null, "未找到设备", 404, 404);
-      Object.assign(dev, body);
-      return jsonResp(dev, "设备更新成功");
+      const patch = {};
+      for (const k of ["model_name", "serial_number", "camera_sn", "manufacturer", "sensor_info", "marker_color", "description"]) {
+        if (body[k] !== undefined) patch[k] = String(body[k] ?? "").trim();
+      }
+      if (Object.keys(patch).length) {
+        await sbRest(`uav_devices?id=eq.${did}`, { method: "PATCH", body: patch, prefer: "return=minimal" });
+        Object.assign(dev, patch);
+      }
+      return jsonResp(dev, "设备更新成功并已同步至云端");
     }
     if (path.startsWith("/api/devices/") && method === "DELETE") {
       const did = Number(path.slice("/api/devices/".length));
+      await sbRest(`uav_devices?id=eq.${did}`, { method: "DELETE", prefer: "return=minimal" });
       data.devices = data.devices.filter((d) => Number(d.id) !== did);
-      return jsonResp({ deleted_id: did }, "设备已删除");
+      return jsonResp({ deleted_id: did }, "设备已从云端删除");
     }
     if (path === "/api/missions" && method === "GET") return jsonResp(data.missions);
     if (path === "/api/missions" && method === "POST") {
-      const nid = Math.max(10, ...(data.missions || []).map((m) => Number(m.id) || 0)) + 1;
       const mname = String(body.mission_name || "").trim();
       if (!mname) return jsonResp(null, "请填写巡检项目名称", 400, 400);
-      const mis = {
-        id: nid,
-        mission_code: String(body.mission_code || `PROJ_${nid}`).trim(),
+      const area = String(body.area_name || body.region_name || "湘潭市").trim();
+      const payload = {
+        mission_code: String(body.mission_code || `PROJ_${Date.now().toString().slice(-6)}`).trim(),
         mission_name: mname,
-        region_name: String(body.region_name || "湘潭市").trim(),
-        mission_date: String(body.mission_date || new Date().toISOString().slice(0, 10)).trim(),
+        area_name: area,
+        region_name: area,
         device_id: body.device_id ? Number(body.device_id) : (data.devices[0]?.id || 1),
         inspector: String(body.inspector || "云端体验管理员").trim(),
+        mission_date: String(body.mission_date || new Date().toISOString().slice(0, 10)).trim(),
+        source_type: String(body.source_type || "manual").trim(),
+        original_dir: area,
         description: String(body.description || "").trim(),
-        record_count: 0,
       };
+      const inserted = await sbRest("uav_missions", { method: "POST", body: payload, prefer: "return=representation" });
+      const mis = { ...(Array.isArray(inserted) ? inserted[0] : payload), record_count: 0 };
       data.missions.unshift(mis);
-      return jsonResp(mis, `项目「${mname}」创建成功，现在可以点「+ 录入」上传航拍照片到本项目`);
+      return jsonResp(mis, `项目「${mname}」已创建并同步至云端，现在可点「+ 录入」上传航拍照片`);
     }
     if (path.startsWith("/api/missions/") && method === "PUT") {
       const mid = Number(path.slice("/api/missions/".length));
       const mis = data.missions.find((m) => Number(m.id) === mid);
       if (!mis) return jsonResp(null, "未找到项目", 404, 404);
-      Object.assign(mis, body);
-      return jsonResp(mis, "项目更新成功");
+      const patch = {};
+      for (const k of ["mission_name", "area_name", "region_name", "inspector", "mission_date", "source_type", "description"]) {
+        if (body[k] !== undefined) patch[k] = String(body[k] ?? "").trim();
+      }
+      if (body.device_id !== undefined) patch.device_id = body.device_id ? Number(body.device_id) : null;
+      if (patch.area_name && !patch.region_name) patch.region_name = patch.area_name;
+      if (patch.region_name && !patch.area_name) patch.area_name = patch.region_name;
+      if (Object.keys(patch).length) {
+        await sbRest(`uav_missions?id=eq.${mid}`, { method: "PATCH", body: patch, prefer: "return=minimal" });
+        Object.assign(mis, patch);
+      }
+      return jsonResp(mis, "项目更新成功并已同步至云端");
     }
     if (path.startsWith("/api/missions/") && method === "DELETE") {
       const mid = Number(path.slice("/api/missions/".length));
       const cascade = u.searchParams.get("cascade") === "1";
-      data.missions = data.missions.filter((m) => Number(m.id) !== mid);
-      data.tracks = data.tracks.filter((t) => Number(t.mission_id) !== mid);
       if (cascade) {
-        data.records = data.records.filter((r) => Number(r.mission_id) !== mid);
-      } else {
-        data.records.forEach((r) => {
-          if (Number(r.mission_id) === mid) { r.mission_id = null; r.mission_name = ""; }
-        });
+        await sbRest(`uav_inspections?mission_id=eq.${mid}`, { method: "DELETE", prefer: "return=minimal" });
       }
-      return jsonResp({ deleted_id: mid }, "项目删除成功");
+      await sbRest(`uav_missions?id=eq.${mid}`, { method: "DELETE", prefer: "return=minimal" });
+      await syncFromSupabase(true);
+      return jsonResp({ deleted_id: mid }, "项目已从云端删除");
     }
     if (path === "/api/missions/tracks" && method === "GET") {
       const mid = u.searchParams.get("mission_id");
@@ -791,12 +991,17 @@
       let inferNote = "";
       let liveDetections = [];
 
-      // 若为用户新上传图片（不在预计算缓存中），自动调用浏览器端 ONNX Runtime Web 执行真实 YOLO 推理！
+      // 若为用户新上传图片（不在预计算缓存中），自动调用浏览器端 ONNX Runtime Web 执行真实 YOLO 推理，并将标注图上传云端共享！
       if (!cached && window.BrowserOnnxYolo) {
-        const srcUrl = uploadedMediaMap.get(rec.media_path) || `./media/${rec.media_path}`;
+        const srcUrl = resolveMediaUrlForImg(rec.media_path);
         const onnxRes = await window.BrowserOnnxYolo.infer(srcUrl, modelId, { conf: 0.25 });
-        const detRel = `uploaded_det/${modelId}_${code}_${Date.now()}.jpg`;
+        let detRel = `uploaded_det/${modelId}_${code}_${Date.now()}.jpg`;
         uploadedMediaMap.set(detRel, onnxRes.annotated_data_url);
+        try {
+          detRel = await uploadImageToSupabase(onnxRes.annotated_data_url, "detections", `${modelId}_${code}`);
+        } catch (err) {
+          console.warn("[CloudSync] 检测标注图上传云端失败，暂用本地缓存:", err?.message || err);
+        }
         detPath = detRel;
         totalDet = onnxRes.total;
         countsCn = onnxRes.counts_cn;
@@ -842,13 +1047,12 @@
           : "未检出超过置信度阈值的显著目标";
       const isDefectModel = modelId === "concrete_defect" || modelId === "surface_crack";
       const reviewStatus = isDefectModel && totalDet > 0 ? "异常待处置" : totalDet > 0 ? "待复核" : "正常";
-      const rep = {
-        id: data._nextReportId++,
+      const repPayload = {
         record_code: code,
-        mission_id: rec.mission_id,
-        mission_name: rec.mission_name,
-        file_name: rec.file_name,
-        media_path: rec.media_path,
+        mission_id: rec.mission_id ? Number(rec.mission_id) : null,
+        mission_name: rec.mission_name || "",
+        file_name: rec.file_name || "",
+        media_path: rec.media_path || "",
         analysis_type: analysisType,
         analysis_type_cn: typeCnMap[analysisType] || "巡检报告",
         model_used: modelMeta?.short_name || modelId,
@@ -866,14 +1070,21 @@
           `- **点位坐标**：WGS84 (${rec.longitude}, ${rec.latitude})，相对航高 ${rec.relative_altitude} m\n` +
           `- **操作提示**：${
             totalDet > 0
-              ? "已生成本张航片专属检测标注图，可切换「原图 / 检测结果图」、打开「卷帘对比」或点击「Word」导出含双图与复检意见的 .docx 报告。"
+              ? "已生成本张航片专属检测标注图并同步至云端，可切换「原图 / 检测结果图」、打开「卷帘对比」或点击「Word」导出含双图与复检意见的 .docx 报告。"
               : "本张航片在当前模型下未检出显著目标，可点击「Word」导出核验归档报告。"
           }` +
           deepseekSection,
         created_at: new Date().toISOString().replace("T", " ").slice(0, 19),
       };
-      data.reports.unshift(rep);
-      return jsonResp(rep, "分析与复检完成");
+      let savedRep = { id: data._nextReportId++, ...repPayload };
+      try {
+        const ins = await sbRest("uav_reports", { method: "POST", body: repPayload, prefer: "return=representation" });
+        if (Array.isArray(ins) && ins[0]) savedRep = ins[0];
+      } catch (err) {
+        console.warn("[CloudSync] 报告写入云端失败:", err?.message || err);
+      }
+      data.reports.unshift(savedRep);
+      return jsonResp(savedRep, "分析与复检完成并已同步至云端");
     }
 
     // 巡检报告中心 & 复核编辑
@@ -899,16 +1110,19 @@
       const rid = Number(path.slice("/api/ai/reports/".length));
       const rep = (data.reports || []).find((r) => Number(r.id) === rid);
       if (!rep) return jsonResp(null, "未找到报告", 404, 404);
-      if (body.review_status) rep.review_status = body.review_status;
-      if (body.review_note !== undefined) rep.review_note = body.review_note;
-      if (body.report_markdown !== undefined) rep.report_markdown = body.report_markdown;
-      rep.reviewer = body.reviewer || "云端体验管理员";
-      return jsonResp(rep, "云端复核修改已生效（当前浏览器会话有效）");
+      const patch = { reviewer: body.reviewer || "云端体验管理员" };
+      if (body.review_status) patch.review_status = body.review_status;
+      if (body.review_note !== undefined) patch.review_note = body.review_note;
+      if (body.report_markdown !== undefined) patch.report_markdown = body.report_markdown;
+      await sbRest(`uav_reports?id=eq.${rid}`, { method: "PATCH", body: patch, prefer: "return=minimal" });
+      Object.assign(rep, patch);
+      return jsonResp(rep, "复核修改已保存并同步至云端");
     }
     if (path.startsWith("/api/ai/reports/") && method === "DELETE") {
       const rid = Number(path.slice("/api/ai/reports/".length));
+      await sbRest(`uav_reports?id=eq.${rid}`, { method: "DELETE", prefer: "return=minimal" });
       data.reports = (data.reports || []).filter((r) => Number(r.id) !== rid);
-      return jsonResp({ deleted_id: rid }, "报告已删除");
+      return jsonResp({ deleted_id: rid }, "报告已从云端删除");
     }
     if (path === "/api/reports/mission/docx" && method === "POST") {
       const blob = await buildMissionReportDocxBlob(body.filters || {}, data, body.title, body.report_markdown);
@@ -953,15 +1167,7 @@
       const fd = options.body instanceof FormData ? options.body : null;
       const file = fd ? fd.get("file") : null;
       const xmpMeta = file && typeof file === "object" && file.size ? await parseDjiXmpFromFile(file) : {};
-      const code = String((fd ? fd.get("record_code") : body.record_code) || `CLOUD_${Date.now().toString().slice(-6)}`).trim();
-      let mediaRel = "photos/BRIDGE_0824_0003.jpg";
-      let fname = "upload.jpg";
-      if (file && typeof file === "object" && file.size) {
-        fname = file.name || "upload.jpg";
-        const dataUrl = await readFileAsDataUrl(file);
-        mediaRel = `uploaded/${code}_${fname}`;
-        uploadedMediaMap.set(mediaRel, dataUrl);
-      }
+      const code = String((fd ? fd.get("record_code") : body.record_code) || `CLOUD_${Date.now().toString().slice(-6)}_${Math.random().toString(36).slice(2, 5).toUpperCase()}`).trim();
       const rawMid = fd ? fd.get("mission_id") : body.mission_id;
       const midVal = rawMid !== null && rawMid !== undefined && rawMid !== "" ? Number(rawMid) : (data.missions[0]?.id || 1);
       const misObj = data.missions.find((m) => Number(m.id) === midVal);
@@ -976,11 +1182,21 @@
       if (lonVal === null || lonVal === undefined || latVal === null || latVal === undefined || !Number.isFinite(Number(lonVal)) || !Number.isFinite(Number(latVal))) {
         return jsonResp(null, "未从照片中读取到有效 GPS 经纬度，请在该弹窗中手动填写真实经度与纬度后再提交", 400, 400);
       }
-      const newRec = {
+
+      let mediaRel = "photos/BRIDGE_0824_0003.jpg";
+      let fname = "upload.jpg";
+      if (file && typeof file === "object" && file.size) {
+        fname = file.name || "upload.jpg";
+        // 上传原始照片至 Supabase Storage，让所有电脑/手机立即可见
+        mediaRel = await uploadImageToSupabase(file, "uploads", code);
+      }
+
+      const dbRow = {
         record_code: code,
-        file_name: fname,
-        media_path: mediaRel,
+        mission_id: midVal,
+        device_id: devId,
         data_type: String(getVal("data_type", xmpMeta.data_type || "oblique_photo")),
+        file_name: fname,
         capture_time: String(getVal("capture_time", xmpMeta.capture_time || new Date().toISOString().replace("T", " ").slice(0, 19))).replace("T", " "),
         longitude: Number(lonVal),
         latitude: Number(latVal),
@@ -988,55 +1204,74 @@
         absolute_altitude: Number(getVal("absolute_altitude", xmpMeta.absolute_altitude ?? 85.0)),
         gimbal_pitch: Number(getVal("gimbal_pitch", xmpMeta.gimbal_pitch ?? -45.0)),
         gimbal_yaw: Number(getVal("gimbal_yaw", xmpMeta.gimbal_yaw ?? 0)),
+        gimbal_roll: 0,
         rtk_flag: Number(getVal("rtk_flag", xmpMeta.rtk_flag ?? 50)),
-        device_id: devId,
-        device_name: devObj?.model_name || "上传影像设备",
-        mission_id: midVal,
-        mission_name: misObj?.mission_name || "云端新建项目",
+        duration_sec: 0,
+        track_length_m: 0,
         inspector: String(getVal("inspector", "云端体验用户")),
+        media_path: mediaRel,
         source_type: "manual",
+      };
+      const inserted = await sbRest("uav_inspections", { method: "POST", body: dbRow, prefer: "return=representation" });
+      const saved = Array.isArray(inserted) && inserted[0] ? inserted[0] : dbRow;
+      const newRec = {
+        ...saved,
+        device_name: devObj?.model_name || "上传影像设备",
+        device_model: devObj?.model_name || "上传影像设备",
+        marker_color: devObj?.marker_color || "#2563eb",
+        mission_name: misObj?.mission_name || "云端新建项目",
+        area_name: misObj?.area_name || misObj?.region_name || "",
       };
       data.records.unshift(newRec);
       rebuildMissionTrack(data, midVal);
-      return jsonResp(newRec, "录入成功！可点击「开始分析」实时执行 ONNX 推理与 DeepSeek 复检，并导出 Word 报告");
+      return jsonResp(newRec, "录入成功并已同步至云端！所有电脑和手机刷新后均可查看与分析");
     }
 
     if (method === "DELETE" && path.startsWith("/api/inspections/")) {
       const code = decodeURIComponent(path.slice("/api/inspections/".length));
+      await sbRest(`uav_inspections?record_code=eq.${encodeURIComponent(code)}`, { method: "DELETE", prefer: "return=minimal" });
       const old = data.records.find((r) => r.record_code === code);
       data.records = data.records.filter((r) => r.record_code !== code);
       if (old?.mission_id != null) rebuildMissionTrack(data, old.mission_id);
-      return jsonResp({ deleted_code: code }, "点位已删除");
+      return jsonResp({ deleted_code: code }, "点位已从云端删除");
     }
     if (method === "POST" && path === "/api/inspections/batch-update") {
-      const codes = new Set(body.record_codes || []);
+      const codes = (body.record_codes || []).map(String);
       const upd = body.updates || {};
-      let cnt = 0;
-      data.records.forEach((r) => {
-        if (codes.has(r.record_code)) {
-          Object.assign(r, upd);
-          if (upd.mission_id) {
-            const m = data.missions.find((x) => String(x.id) === String(upd.mission_id));
-            if (m) r.mission_name = m.mission_name;
-          }
-          cnt++;
-        }
-      });
-      return jsonResp({ updated_count: cnt }, `批量修改完成（${cnt} 条）`);
+      const patch = {};
+      for (const k of ["mission_id", "device_id", "data_type", "inspector", "relative_altitude", "gimbal_pitch"]) {
+        if (upd[k] !== undefined && upd[k] !== "") patch[k] = upd[k];
+      }
+      if (codes.length && Object.keys(patch).length) {
+        const inExpr = `(${codes.map((c) => `"${c.replace(/"/g, "")}"`).join(",")})`;
+        await sbRest(`uav_inspections?record_code=in.${encodeURIComponent(inExpr)}`, { method: "PATCH", body: patch, prefer: "return=minimal" });
+        await syncFromSupabase(true);
+      }
+      return jsonResp({ updated_count: codes.length }, `批量修改完成并同步云端（${codes.length} 条）`);
     }
     if (method === "POST" && path === "/api/inspections/batch-delete") {
-      const codes = new Set(body.record_codes || []);
-      const before = data.records.length;
-      data.records = data.records.filter((r) => !codes.has(r.record_code));
-      return jsonResp({ deleted_count: before - data.records.length }, `批量删除完成`);
+      const codes = (body.record_codes || []).map(String);
+      if (codes.length) {
+        const inExpr = `(${codes.map((c) => `"${c.replace(/"/g, "")}"`).join(",")})`;
+        await sbRest(`uav_inspections?record_code=in.${encodeURIComponent(inExpr)}`, { method: "DELETE", prefer: "return=minimal" });
+        await syncFromSupabase(true);
+      }
+      return jsonResp({ deleted_count: codes.length }, `批量删除完成并已同步云端`);
     }
 
-    // 演示写操作提示（云端只读安全沙盒）
     if (method === "PUT" && path.startsWith("/api/inspections/")) {
       const code = decodeURIComponent(path.slice("/api/inspections/".length));
       const rec = data.records.find((r) => r.record_code === code);
-      if (rec) Object.assign(rec, body);
-      return jsonResp(rec || {}, "修改已在当前演示会话生效");
+      const patch = {};
+      for (const k of ["mission_id", "device_id", "data_type", "capture_time", "longitude", "latitude", "relative_altitude", "absolute_altitude", "gimbal_pitch", "gimbal_yaw", "inspector"]) {
+        if (body[k] !== undefined) patch[k] = body[k];
+      }
+      if (Object.keys(patch).length) {
+        await sbRest(`uav_inspections?record_code=eq.${encodeURIComponent(code)}`, { method: "PATCH", body: patch, prefer: "return=minimal" });
+        if (rec) Object.assign(rec, patch);
+        await syncFromSupabase(true);
+      }
+      return jsonResp(rec || {}, "修改已保存并同步至云端");
     }
     return jsonResp(null, "当前为云端浏览器模式，后台大视频转码请在本地部署版中使用", 400, 400);
   }
@@ -1262,6 +1497,7 @@
 
     document.getElementById("btnLiAddToMap")?.addEventListener("click", async () => {
       if (!liState.rawDataUrl || !liState.lastRes) return;
+      const addBtn = document.getElementById("btnLiAddToMap");
       const data = await ensureDb();
       const res = liState.lastRes;
       const meta = liState.meta || {};
@@ -1278,70 +1514,86 @@
         lon = Number(parts[0].toFixed(8));
         lat = Number(parts[1].toFixed(8));
       }
-      const code = `LIVE_${Date.now().toString().slice(-6)}`;
-      const rawRel = `uploaded/${code}_${liState.fileName}`;
-      const detRel = `uploaded_det/${res.model_id}_${code}.jpg`;
-      uploadedMediaMap.set(rawRel, liState.rawDataUrl);
-      uploadedMediaMap.set(detRel, liState.detDataUrl);
-      aiCache[`${code}|${res.model_id}`] = {
-        record_code: code,
-        model_id: res.model_id,
-        detected_image_path: detRel,
-        total: res.total,
-        max_conf: res.max_conf,
-        counts_cn: res.counts_cn,
-      };
-      const curFilterMid = document.getElementById("fMissionId")?.value;
-      const targetMid = curFilterMid && curFilterMid !== "all" ? Number(curFilterMid) : (data.missions[0]?.id || 1);
-      const targetMission = data.missions.find((m) => Number(m.id) === targetMid) || data.missions[0];
-      const newRec = {
-        record_code: code,
-        file_name: liState.fileName,
-        media_path: rawRel,
-        data_type: meta.data_type || "oblique_photo",
-        capture_time: meta.capture_time || new Date().toISOString().replace("T", " ").slice(0, 19),
-        longitude: lon,
-        latitude: lat,
-        relative_altitude: Number(meta.relative_altitude ?? 42.0),
-        absolute_altitude: Number(meta.absolute_altitude ?? 82.0),
-        gimbal_pitch: Number(meta.gimbal_pitch ?? -45.0),
-        gimbal_yaw: Number(meta.gimbal_yaw ?? 0),
-        rtk_flag: Number(meta.rtk_flag ?? 50),
-        device_id: meta.suggested_device_id || data.devices[0]?.id || 1,
-        device_name: meta.camera_model || "移动端实时上传",
-        mission_id: targetMission?.id || 1,
-        mission_name: targetMission?.mission_name || "云端实时推理",
-        inspector: "云端体验用户",
-        source_type: "manual",
-      };
-      data.records.unshift(newRec);
-      rebuildMissionTrack(data, newRec.mission_id);
-      data.reports.unshift({
-        id: data._nextReportId++,
-        record_code: code,
-        mission_id: newRec.mission_id,
-        mission_name: newRec.mission_name,
-        file_name: newRec.file_name,
-        media_path: rawRel,
-        analysis_type: "report",
-        analysis_type_cn: "巡检报告",
-        model_used: res.model_short,
-        model_id: res.model_id,
-        review_status: res.total > 0 ? "待复核" : "正常",
-        reviewer: "",
-        review_note: "",
-        detected_image_path: detRel,
-        detection_summary: { total: res.total, counts_cn: res.counts_cn },
-        report_markdown: liState.lastReview || `### ${code} 浏览器端实时 YOLO 推理报告\n\n- **模型**：${res.model_name}\n- **检出数**：${res.total}（耗时 ${(res.elapsed_ms / 1000).toFixed(2)}s）`,
-        created_at: newRec.capture_time,
-      });
-      liModal?.classList.add("hidden");
-      document.getElementById("btnSearch")?.click();
-      setTimeout(() => {
-        const firstCard = document.querySelector("#recordList .record-item, #recordList .record-card");
-        firstCard?.click();
-      }, 350);
-      if (liStatus) liStatus.textContent = `已作为点位 ${code}（${lon.toFixed(6)}, ${lat.toFixed(6)}）加入地图与点位列表！`;
+      if (addBtn) addBtn.disabled = true;
+      if (liStatus) liStatus.textContent = "正在将原图与检测标注图上传至云端数据库，同步给所有设备…";
+      try {
+        const code = `LIVE_${Date.now().toString().slice(-6)}_${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+        const rawUrlCloud = await uploadImageToSupabase(liState.rawDataUrl, "uploads", code);
+        const detUrlCloud = await uploadImageToSupabase(liState.detDataUrl, "detections", `${res.model_id}_${code}`);
+        aiCache[`${code}|${res.model_id}`] = {
+          record_code: code,
+          model_id: res.model_id,
+          detected_image_path: detUrlCloud,
+          total: res.total,
+          max_conf: res.max_conf,
+          counts_cn: res.counts_cn,
+        };
+        const curFilterMid = document.getElementById("fMissionId")?.value;
+        const targetMid = curFilterMid && curFilterMid !== "all" ? Number(curFilterMid) : (data.missions[0]?.id || 1);
+        const targetMission = data.missions.find((m) => Number(m.id) === targetMid) || data.missions[0];
+        const capTime = meta.capture_time || new Date().toISOString().replace("T", " ").slice(0, 19);
+        const recRow = {
+          record_code: code,
+          mission_id: targetMission?.id || 1,
+          device_id: meta.suggested_device_id || data.devices[0]?.id || 1,
+          data_type: meta.data_type || "oblique_photo",
+          file_name: liState.fileName,
+          capture_time: capTime,
+          longitude: lon,
+          latitude: lat,
+          relative_altitude: Number(meta.relative_altitude ?? 42.0),
+          absolute_altitude: Number(meta.absolute_altitude ?? 82.0),
+          gimbal_pitch: Number(meta.gimbal_pitch ?? -45.0),
+          gimbal_yaw: Number(meta.gimbal_yaw ?? 0),
+          gimbal_roll: 0,
+          rtk_flag: Number(meta.rtk_flag ?? 50),
+          duration_sec: 0,
+          track_length_m: 0,
+          inspector: "云端体验用户",
+          media_path: rawUrlCloud,
+          source_type: "manual",
+        };
+        await sbRest("uav_inspections", { method: "POST", body: recRow, prefer: "return=representation" });
+        const repRow = {
+          record_code: code,
+          mission_id: recRow.mission_id,
+          mission_name: targetMission?.mission_name || "云端实时推理",
+          file_name: recRow.file_name,
+          media_path: rawUrlCloud,
+          analysis_type: "report",
+          analysis_type_cn: "巡检报告",
+          model_used: res.model_short,
+          model_id: res.model_id,
+          review_status: res.total > 0 ? "待复核" : "正常",
+          reviewer: "",
+          review_note: "",
+          detected_image_path: detUrlCloud,
+          detection_summary: { total: res.total, counts_cn: res.counts_cn },
+          report_markdown: liState.lastReview || `### ${code} 浏览器端实时 YOLO 推理报告\n\n- **模型**：${res.model_name}\n- **检出数**：${res.total}（耗时 ${(res.elapsed_ms / 1000).toFixed(2)}s）`,
+          created_at: capTime,
+        };
+        await sbRest("uav_reports", { method: "POST", body: repRow, prefer: "return=representation" });
+        await syncFromSupabase(true);
+        liModal?.classList.add("hidden");
+        document.getElementById("btnSearch")?.click();
+        setTimeout(() => {
+          const firstCard = document.querySelector("#recordList .record-item, #recordList .record-card");
+          firstCard?.click();
+        }, 450);
+        if (liStatus) liStatus.textContent = `已将点位 ${code}（${lon.toFixed(6)}, ${lat.toFixed(6)}）同步至云端并加入地图！`;
+      } catch (err) {
+        if (liStatus) liStatus.textContent = `同步云端失败：${err?.message || err}`;
+        alert(`加入地图并同步云端失败：${err?.message || err}`);
+      } finally {
+        if (addBtn) addBtn.disabled = false;
+      }
+    });
+
+    // 切回浏览器标签页时自动静默同步云端最新数据
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        syncFromSupabase(false).catch(() => {});
+      }
     });
   });
 })();
