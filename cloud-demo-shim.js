@@ -27,47 +27,164 @@
     });
   }
 
-  // 纯前端解析大疆无人机航拍照片 XMP 航测元数据（GPS 经纬度 / 航高 / 云台俯仰 / RTK / 相机型号）
+  // 纯前端解析标准 JPEG 二进制 EXIF（兼容大疆全系、奥特尔及手机 GPS IFD + 拍摄时间 + 相机型号）
+  function parseJpegExifBinary(buf) {
+    const res = { lat: null, lon: null, absAlt: null, model: null, captureTime: null };
+    try {
+      const view = new DataView(buf);
+      if (view.byteLength < 12 || view.getUint16(0, false) !== 0xffd8) return res;
+      let off = 2;
+      while (off + 4 < view.byteLength) {
+        if (view.getUint8(off) !== 0xff) break;
+        const marker = view.getUint8(off + 1);
+        if (marker === 0xda || marker === 0xd9) break;
+        const segLen = view.getUint16(off + 2, false);
+        if (segLen < 2 || off + 2 + segLen > view.byteLength) break;
+        if (
+          marker === 0xe1 &&
+          segLen > 14 &&
+          view.getUint32(off + 4, false) === 0x45786966 && // "Exif"
+          view.getUint16(off + 8, false) === 0x0000
+        ) {
+          const tiffStart = off + 10;
+          const le = view.getUint16(tiffStart, false) === 0x4949; // "II" vs "MM"
+          const u16 = (p) => view.getUint16(p, le);
+          const u32 = (p) => view.getUint32(p, le);
+          const readAscii = (valOff, cnt) => {
+            const start = cnt <= 4 ? valOff : tiffStart + u32(valOff);
+            if (start < 0 || start + cnt > view.byteLength) return "";
+            let s = "";
+            for (let i = 0; i < cnt; i++) {
+              const ch = view.getUint8(start + i);
+              if (ch === 0) break;
+              s += String.fromCharCode(ch);
+            }
+            return s.trim();
+          };
+          const readRat = (p) => {
+            if (p + 8 > view.byteLength) return NaN;
+            const num = u32(p);
+            const den = u32(p + 4);
+            return den ? num / den : NaN;
+          };
+          const readIfd = (ifdRel) => {
+            const base = tiffStart + ifdRel;
+            if (base + 2 > view.byteLength) return {};
+            const count = u16(base);
+            const map = {};
+            for (let i = 0; i < count; i++) {
+              const e = base + 2 + i * 12;
+              if (e + 12 > view.byteLength) break;
+              const tag = u16(e);
+              const type = u16(e + 2);
+              const cnt = u32(e + 4);
+              map[tag] = { type, cnt, valOff: e + 8 };
+            }
+            return map;
+          };
+
+          const ifd0 = readIfd(u32(tiffStart + 4));
+          if (ifd0[0x0110]) res.model = readAscii(ifd0[0x0110].valOff, ifd0[0x0110].cnt) || null;
+          if (ifd0[0x0132]) res.captureTime = readAscii(ifd0[0x0132].valOff, ifd0[0x0132].cnt) || null;
+
+          if (ifd0[0x8769]) {
+            const exifIfd = readIfd(u32(ifd0[0x8769].valOff));
+            const dtEnt = exifIfd[0x9003] || exifIfd[0x9004];
+            if (dtEnt) {
+              const dtStr = readAscii(dtEnt.valOff, dtEnt.cnt);
+              if (dtStr) res.captureTime = dtStr;
+            }
+          }
+
+          if (ifd0[0x8825]) {
+            const gps = readIfd(u32(ifd0[0x8825].valOff));
+            const readDms = (tag) => {
+              const ent = gps[tag];
+              if (!ent || ent.cnt < 3) return null;
+              const p = tiffStart + u32(ent.valOff);
+              const d = readRat(p), m = readRat(p + 8), s = readRat(p + 16);
+              if (!Number.isFinite(d) || !Number.isFinite(m) || !Number.isFinite(s)) return null;
+              return d + m / 60 + s / 3600;
+            };
+            const latV = readDms(2);
+            const lonV = readDms(4);
+            const latRef = gps[1] ? readAscii(gps[1].valOff, gps[1].cnt).toUpperCase() : "N";
+            const lonRef = gps[3] ? readAscii(gps[3].valOff, gps[3].cnt).toUpperCase() : "E";
+            if (latV !== null && Math.abs(latV) > 0.01) res.lat = Number((latRef === "S" ? -latV : latV).toFixed(8));
+            if (lonV !== null && Math.abs(lonV) > 0.01) res.lon = Number((lonRef === "W" ? -lonV : lonV).toFixed(8));
+            if (gps[6]) {
+              const altP = tiffStart + u32(gps[6].valOff);
+              const altV = readRat(altP);
+              if (Number.isFinite(altV)) {
+                const altRef = gps[5] ? view.getUint8(gps[5].valOff) : 0;
+                res.absAlt = Number((altRef === 1 ? -altV : altV).toFixed(3));
+              }
+            }
+          }
+          break;
+        }
+        off += 2 + segLen;
+      }
+    } catch {}
+    return res;
+  }
+
+  // 纯前端多机型航拍照片元数据解析：完整兼容大疆御3/精灵4 RTK (GpsLongtitude 拼写) 与标准 EXIF GPS IFD
   async function parseDjiXmpFromFile(file) {
     const out = {
       file_name: file?.name || "upload.jpg",
       has_gps: false,
-      longitude: 112.8502,
-      latitude: 27.8855,
-      relative_altitude: 45.0,
-      absolute_altitude: 85.0,
-      gimbal_pitch: -45.0,
-      gimbal_yaw: 0.0,
-      rtk_flag: 50,
+      longitude: null,
+      latitude: null,
+      relative_altitude: null,
+      absolute_altitude: null,
+      gimbal_pitch: null,
+      gimbal_yaw: null,
+      rtk_flag: null,
       camera_model: "",
-      capture_time: new Date().toISOString().replace("T", " ").slice(0, 19),
-      data_type: "oblique_photo",
-      parse_source: "云端浏览器读取（未检测到 DJI XMP GPS，已填湘潭大学默认参考坐标）",
+      capture_time: null,
+      data_type: null,
+      parse_source: "未在照片中检测到 GPS 坐标（请手动核对填写经纬度）",
     };
     if (!file || typeof file.slice !== "function") return out;
     try {
-      const headBuf = await file.slice(0, 98304).arrayBuffer();
+      // 扫描前 512KB，防止大图缩略图导致 XMP 块被截断
+      const headBuf = await file.slice(0, 524288).arrayBuffer();
+      const exif = parseJpegExifBinary(headBuf);
       const txt = new TextDecoder("latin1").decode(headBuf);
-      const getAttr = (k) => {
-        const m = txt.match(new RegExp(`${k}="([^"]+)"`, "i")) || txt.match(new RegExp(`<${k}>([^<]+)<`, "i"));
-        return m ? m[1].trim() : null;
+      const getAttr = (...keys) => {
+        for (const k of keys) {
+          const m = txt.match(new RegExp(`${k}="([^"]+)"`, "i")) || txt.match(new RegExp(`<${k}>([^<]+)<`, "i"));
+          if (m && m[1].trim()) return m[1].trim();
+        }
+        return null;
       };
-      const lat = parseFloat(getAttr("drone-dji:GpsLatitude"));
-      const lon = parseFloat(getAttr("drone-dji:GpsLongitude"));
-      const relAlt = parseFloat(getAttr("drone-dji:RelativeAltitude"));
-      const absAlt = parseFloat(getAttr("drone-dji:AbsoluteAltitude"));
-      const pitch = parseFloat(getAttr("drone-dji:GimbalPitchDegree"));
-      const yaw = parseFloat(getAttr("drone-dji:GimbalYawDegree"));
+      const sources = [];
+      let lat = parseFloat(getAttr("drone-dji:GpsLatitude", "drone-dji:GPSLatitude") || "");
+      // 兼容大疆精灵 4 RTK 等机型的历史拼写 "GpsLongtitude"
+      let lon = parseFloat(getAttr("drone-dji:GpsLongitude", "drone-dji:GpsLongtitude", "drone-dji:GPSLongitude") || "");
+      const relAlt = parseFloat(getAttr("drone-dji:RelativeAltitude") || "");
+      let absAlt = parseFloat(getAttr("drone-dji:AbsoluteAltitude") || "");
+      const pitch = parseFloat(getAttr("drone-dji:GimbalPitchDegree") || "");
+      const yaw = parseFloat(getAttr("drone-dji:GimbalYawDegree") || "");
       const rtk = parseInt(getAttr("drone-dji:RtkFlag") || "", 10);
-      const model = getAttr("tiff:Model") || getAttr("drone-dji:DroneModel") || "";
-      const cdate = getAttr("xmp:CreateDate") || getAttr("exif:DateTimeOriginal");
+      const model = getAttr("tiff:Model", "drone-dji:DroneModel") || exif.model || "";
+      const cdate = getAttr("xmp:CreateDate", "exif:DateTimeOriginal") || exif.captureTime || "";
 
-      if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) > 0.1 && Math.abs(lon) > 0.1) {
-        out.latitude = Number(lat.toFixed(7));
-        out.longitude = Number(lon.toFixed(7));
+      if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) > 0.01 && Math.abs(lon) > 0.01) {
+        out.latitude = Number(lat.toFixed(8));
+        out.longitude = Number(lon.toFixed(8));
         out.has_gps = true;
+        sources.push("DJI XMP");
+      } else if (exif.lat !== null && exif.lon !== null) {
+        out.latitude = exif.lat;
+        out.longitude = exif.lon;
+        out.has_gps = true;
+        sources.push("EXIF GPS");
       }
+
       if (Number.isFinite(relAlt) && relAlt > 0) out.relative_altitude = Number(relAlt.toFixed(2));
+      if (!Number.isFinite(absAlt) && exif.absAlt !== null) absAlt = exif.absAlt;
       if (Number.isFinite(absAlt)) out.absolute_altitude = Number(absAlt.toFixed(2));
       if (Number.isFinite(pitch)) {
         out.gimbal_pitch = Number(pitch.toFixed(1));
@@ -80,7 +197,7 @@
         out.capture_time = cdate.replace("T", " ").replace(/^(\d{4}):(\d{2}):(\d{2})/, "$1-$2-$3").slice(0, 19);
       }
       if (out.has_gps) {
-        out.parse_source = `已自动解析大疆 XMP 航测元数据（${out.camera_model || "DJI"} · GPS ${out.longitude}, ${out.latitude} · 航高 ${out.relative_altitude}m）`;
+        out.parse_source = `已自动解析 ${sources.join("+")}（${out.camera_model || "航拍相机"} · ${out.longitude}, ${out.latitude}${out.relative_altitude ? ` · 航高 ${out.relative_altitude}m` : ""}）`;
       }
     } catch {}
     return out;
@@ -854,14 +971,19 @@
         const v = fd ? fd.get(k) : body[k];
         return v !== null && v !== undefined && String(v).trim() !== "" ? v : def;
       };
+      const lonVal = getVal("longitude", xmpMeta.longitude);
+      const latVal = getVal("latitude", xmpMeta.latitude);
+      if (lonVal === null || lonVal === undefined || latVal === null || latVal === undefined || !Number.isFinite(Number(lonVal)) || !Number.isFinite(Number(latVal))) {
+        return jsonResp(null, "未从照片中读取到有效 GPS 经纬度，请在该弹窗中手动填写真实经度与纬度后再提交", 400, 400);
+      }
       const newRec = {
         record_code: code,
         file_name: fname,
         media_path: mediaRel,
         data_type: String(getVal("data_type", xmpMeta.data_type || "oblique_photo")),
         capture_time: String(getVal("capture_time", xmpMeta.capture_time || new Date().toISOString().replace("T", " ").slice(0, 19))).replace("T", " "),
-        longitude: Number(getVal("longitude", xmpMeta.longitude ?? 112.8502)),
-        latitude: Number(getVal("latitude", xmpMeta.latitude ?? 27.8855)),
+        longitude: Number(lonVal),
+        latitude: Number(latVal),
         relative_altitude: Number(getVal("relative_altitude", xmpMeta.relative_altitude ?? 45.0)),
         absolute_altitude: Number(getVal("absolute_altitude", xmpMeta.absolute_altitude ?? 85.0)),
         gimbal_pitch: Number(getVal("gimbal_pitch", xmpMeta.gimbal_pitch ?? -45.0)),
