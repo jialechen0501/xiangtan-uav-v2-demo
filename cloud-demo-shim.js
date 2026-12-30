@@ -1115,7 +1115,7 @@
     const liChips = document.getElementById("liChips");
     const liImg = document.getElementById("liPreviewImg");
     const liReviewBox = document.getElementById("liReviewBox");
-    let liState = { rawDataUrl: "", detDataUrl: "", showDet: true, fileName: "", lastRes: null, lastReview: "" };
+    let liState = { rawDataUrl: "", detDataUrl: "", showDet: true, fileName: "", lastRes: null, lastReview: "", meta: null };
 
     // 拦截全局单点 Word 报告下载链接 (<a href="/api/ai/reports/{id}/docx">)，在浏览器端生成真实 .docx 下载！
     document.addEventListener("click", async (ev) => {
@@ -1175,6 +1175,7 @@
         const rawUrl = await readFileAsDataUrl(file);
         liState.rawDataUrl = rawUrl;
         liState.fileName = file.name || "upload.jpg";
+        liState.meta = await parseDjiXmpFromFile(file);
         const modelId = liModel?.value || "concrete_defect";
         const conf = Number(liConf?.value || 0.25);
 
@@ -1263,6 +1264,20 @@
       if (!liState.rawDataUrl || !liState.lastRes) return;
       const data = await ensureDb();
       const res = liState.lastRes;
+      const meta = liState.meta || {};
+      let lon = meta.has_gps && Number.isFinite(Number(meta.longitude)) ? Number(meta.longitude) : null;
+      let lat = meta.has_gps && Number.isFinite(Number(meta.latitude)) ? Number(meta.latitude) : null;
+      if (lon === null || lat === null) {
+        const manual = window.prompt("当前图片不含 GPS 经纬度信息，请输入真实 WGS84 坐标（格式：经度,纬度，如 112.9045,27.8561）：", "");
+        if (!manual) return;
+        const parts = manual.split(/[,，\s]+/).map(Number);
+        if (parts.length < 2 || !Number.isFinite(parts[0]) || !Number.isFinite(parts[1])) {
+          alert("经纬度格式无效，请重新输入（例如 112.9045,27.8561）");
+          return;
+        }
+        lon = Number(parts[0].toFixed(8));
+        lat = Number(parts[1].toFixed(8));
+      }
       const code = `LIVE_${Date.now().toString().slice(-6)}`;
       const rawRel = `uploaded/${code}_${liState.fileName}`;
       const detRel = `uploaded_det/${res.model_id}_${code}.jpg`;
@@ -1276,27 +1291,31 @@
         max_conf: res.max_conf,
         counts_cn: res.counts_cn,
       };
+      const curFilterMid = document.getElementById("fMissionId")?.value;
+      const targetMid = curFilterMid && curFilterMid !== "all" ? Number(curFilterMid) : (data.missions[0]?.id || 1);
+      const targetMission = data.missions.find((m) => Number(m.id) === targetMid) || data.missions[0];
       const newRec = {
         record_code: code,
         file_name: liState.fileName,
         media_path: rawRel,
-        data_type: "oblique_photo",
-        capture_time: new Date().toISOString().replace("T", " ").slice(0, 19),
-        longitude: 112.8502 + (Math.random() - 0.5) * 0.002,
-        latitude: 27.8855 + (Math.random() - 0.5) * 0.002,
-        relative_altitude: 42.0,
-        absolute_altitude: 82.0,
-        gimbal_pitch: -45.0,
-        gimbal_yaw: 0,
-        rtk_flag: 50,
-        device_id: data.devices[0]?.id || 1,
-        device_name: "移动端实时上传",
-        mission_id: data.missions[0]?.id || 1,
-        mission_name: data.missions[0]?.mission_name || "云端实时推理",
+        data_type: meta.data_type || "oblique_photo",
+        capture_time: meta.capture_time || new Date().toISOString().replace("T", " ").slice(0, 19),
+        longitude: lon,
+        latitude: lat,
+        relative_altitude: Number(meta.relative_altitude ?? 42.0),
+        absolute_altitude: Number(meta.absolute_altitude ?? 82.0),
+        gimbal_pitch: Number(meta.gimbal_pitch ?? -45.0),
+        gimbal_yaw: Number(meta.gimbal_yaw ?? 0),
+        rtk_flag: Number(meta.rtk_flag ?? 50),
+        device_id: meta.suggested_device_id || data.devices[0]?.id || 1,
+        device_name: meta.camera_model || "移动端实时上传",
+        mission_id: targetMission?.id || 1,
+        mission_name: targetMission?.mission_name || "云端实时推理",
         inspector: "云端体验用户",
         source_type: "manual",
       };
       data.records.unshift(newRec);
+      rebuildMissionTrack(data, newRec.mission_id);
       data.reports.unshift({
         id: data._nextReportId++,
         record_code: code,
@@ -1313,12 +1332,16 @@
         review_note: "",
         detected_image_path: detRel,
         detection_summary: { total: res.total, counts_cn: res.counts_cn },
-        report_markdown: `### ${code} 浏览器端实时 YOLO 推理报告\n\n- **模型**：${res.model_name}\n- **检出数**：${res.total}（耗时 ${(res.elapsed_ms / 1000).toFixed(2)}s）`,
+        report_markdown: liState.lastReview || `### ${code} 浏览器端实时 YOLO 推理报告\n\n- **模型**：${res.model_name}\n- **检出数**：${res.total}（耗时 ${(res.elapsed_ms / 1000).toFixed(2)}s）`,
         created_at: newRec.capture_time,
       });
       liModal?.classList.add("hidden");
       document.getElementById("btnSearch")?.click();
-      if (liStatus) liStatus.textContent = `已作为点位 ${code} 加入地图与点位列表！`;
+      setTimeout(() => {
+        const firstCard = document.querySelector("#recordList .record-item, #recordList .record-card");
+        firstCard?.click();
+      }, 350);
+      if (liStatus) liStatus.textContent = `已作为点位 ${code}（${lon.toFixed(6)}, ${lat.toFixed(6)}）加入地图与点位列表！`;
     });
   });
 })();
