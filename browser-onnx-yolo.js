@@ -7,12 +7,16 @@
 (function initBrowserOnnxYolo() {
   const ORT_CDNS = [
     {
-      js: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.min.js",
-      wasmBase: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/",
+      js: "./vendor/ort/ort.min.js",
+      wasmBase: "./vendor/ort/",
     },
     {
       js: "https://unpkg.com/onnxruntime-web@1.18.0/dist/ort.min.js",
       wasmBase: "https://unpkg.com/onnxruntime-web@1.18.0/dist/",
+    },
+    {
+      js: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/ort.min.js",
+      wasmBase: "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.18.0/dist/",
     },
   ];
 
@@ -143,13 +147,28 @@
     return { cfg, session };
   }
 
-  function loadImageElement(src) {
+  async function loadImageElement(src) {
+    let imgSrc = src;
+    let objUrl = null;
+    if (/^https?:\/\//i.test(String(src || ""))) {
+      const resp = await fetch(src, { mode: "cors" });
+      if (!resp.ok) throw new Error(`云端图片拉取失败 (HTTP ${resp.status})`);
+      const blob = await resp.blob();
+      objUrl = URL.createObjectURL(blob);
+      imgSrc = objUrl;
+    }
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = "anonymous";
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error("图片解码失败，请确认文件为 JPG/PNG 格式"));
-      img.src = src;
+      img.onload = () => {
+        if (objUrl) URL.revokeObjectURL(objUrl);
+        resolve(img);
+      };
+      img.onerror = () => {
+        if (objUrl) URL.revokeObjectURL(objUrl);
+        reject(new Error("图片解码失败，请确认文件为 JPG/PNG 格式"));
+      };
+      img.src = imgSrc;
     });
   }
 

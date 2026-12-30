@@ -117,14 +117,23 @@
 
   async function urlToJpegAsset(url, maxDim = 1100) {
     if (!url) return null;
+    let objUrl = null;
     try {
+      let imgSrc = url;
+      if (/^https?:\/\//i.test(String(url))) {
+        const resp = await fetch(url, { mode: "cors" });
+        if (!resp.ok) return null;
+        objUrl = URL.createObjectURL(await resp.blob());
+        imgSrc = objUrl;
+      }
       const img = await new Promise((resolve, reject) => {
         const im = new Image();
         im.crossOrigin = "anonymous";
         im.onload = () => resolve(im);
         im.onerror = reject;
-        im.src = url;
+        im.src = imgSrc;
       });
+      if (objUrl) { URL.revokeObjectURL(objUrl); objUrl = null; }
       const iw = img.naturalWidth || img.width;
       const ih = img.naturalHeight || img.height;
       const sc = Math.min(1, maxDim / Math.max(iw, ih));
